@@ -28,7 +28,7 @@ public partial class App : WpfApplication
     private CreditShowPaths _paths = new();
     private AppSettings _settings = new();
     private AppUpdater? _updater;
-    private string _currentVersion = "1.0.1";
+    private string _currentVersion = "1.0.2";
     private ReleaseUpdateInfo? _availableUpdate;
     private string? _notifiedUpdateTag;
     private UpdateWindow? _updateWindow;
@@ -75,6 +75,7 @@ public partial class App : WpfApplication
             StartupRegistration.TrySetEnabled(_settings.LaunchAtStartup, _executablePath, out _);
         }
 
+        var serviceOrder = _settings.GetNormalizedServiceOrder();
         var visibleServices = _settings.GetNormalizedVisibleServices();
 
         var providers = new IQuotaProvider[]
@@ -85,7 +86,7 @@ public partial class App : WpfApplication
         };
 
         _coordinator = new RefreshCoordinator(providers, _paths.SnapshotsCachePath);
-        _viewModel = new MainViewModel(visibleServices, antigravityPlanOverride: _settings.AntigravityPlanLabel);
+        _viewModel = new MainViewModel(visibleServices, antigravityPlanOverride: _settings.AntigravityPlanLabel, serviceOrder: serviceOrder);
         _viewModel.UpdateSnapshots(_coordinator.GetSnapshots().Values);
 
         _coordinator.SnapshotUpdated += snapshot =>
@@ -103,31 +104,25 @@ public partial class App : WpfApplication
             () => Shutdown(0),
             SetClaudeConnectionAsync,
             GetUpdateMenuLabel,
-            () => CheckForUpdatesAsync(manual: true));
+            () => CheckForUpdatesAsync(manual: true),
+            SetServiceOrder);
         MainWindow = _mainWindow;
 
         _tray = new TrayController(
-            isWindowVisible: () => _mainWindow.IsVisible,
-            isTopmost: () => _viewModel.IsTopmost,
             isSnapToEdge: () => _mainWindow.CurrentSettings.SnapToEdge,
             isLaunchAtStartup: IsLaunchAtStartupEnabled,
+            getServiceOrder: () => _viewModel.ServiceOrder,
             getVisibleServices: () => _viewModel.VisibleServices,
             onSetServiceVisibility: SetServiceVisibility,
             getAntigravityPlan: () => _viewModel.AntigravityPlanOverride,
             onSetAntigravityPlan: SetAntigravityPlan,
-            onToggleVisibility: () =>
-            {
-                if (_mainWindow.IsVisible)
-                {
-                    _mainWindow.HideToTray();
-                }
-                else
-                {
-                    _mainWindow.ShowAndBringToFront();
-                }
-            },
+            onShowWindow: () => _mainWindow.ShowAndBringToFront(),
             onRefresh: () => _ = TriggerRefreshVisibleAsync(),
-            onToggleTopmost: () => _mainWindow.SetTopmost(!_viewModel.IsTopmost),
+            onOpenCustomOrder: () =>
+            {
+                _mainWindow.ShowAndBringToFront();
+                Dispatcher.BeginInvoke(DispatcherPriority.Input, _mainWindow.OpenOrderPopup);
+            },
             onToggleSnapToEdge: () => _mainWindow.SetSnapToEdge(!_mainWindow.CurrentSettings.SnapToEdge),
             onToggleLaunchAtStartup: ToggleLaunchAtStartup,
             getUpdateMenuLabel: GetUpdateMenuLabel,
@@ -198,6 +193,18 @@ public partial class App : WpfApplication
         {
             _ = _coordinator.RefreshAsync(service, _shutdownCts.Token);
         }
+    }
+
+    private void SetServiceOrder(IReadOnlyList<ServiceId> order)
+    {
+        if (_viewModel is null || _mainWindow is null)
+        {
+            return;
+        }
+
+        var updated = _mainWindow.CurrentSettings.WithServiceOrder(order);
+        _viewModel.SetServiceOrder(updated.GetNormalizedServiceOrder(), updated.GetNormalizedVisibleServices());
+        _mainWindow.ApplyServiceOrderSettings(updated);
     }
 
     private void SetAntigravityPlan(string? planLabel)

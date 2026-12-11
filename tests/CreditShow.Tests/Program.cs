@@ -1089,7 +1089,7 @@ await RunTest("AppVersion parses SemVer tags and orders stable releases above pr
     Assert(!AppUpdater.IsNewerVersion("1.0.0", "1.0.0+abc123"), "build metadata equal");
     Assert(!AppUpdater.IsNewerVersion("1.2.0", "1.1.9"), "older not newer");
     Assert(!AppVersion.TryParse("not-a-version", out _), "invalid rejected");
-    AssertEqual("1.0.1", AppUpdater.GetCurrentVersion(typeof(CreditShow.App).Assembly), "app assembly version is 1.0.1");
+    AssertEqual("1.0.2", AppUpdater.GetCurrentVersion(typeof(CreditShow.App).Assembly), "app assembly version is 1.0.2");
     return Task.CompletedTask;
 });
 
@@ -1859,6 +1859,149 @@ await RunTest("Detail popup normalizes embedded newlines from parsed Antigravity
             AssertRow("周限额", maxCountText, expectLabelTrimmed: false, expectValueTrimmed: true);
             AssertRow($"{longLabel}剩余", "64%", expectLabelTrimmed: true, expectValueTrimmed: false);
         }
+    });
+});
+
+await RunTest("Custom service order normalizes, persists across JSON/visibility toggles, updates MainViewModel discs before move notification, and replaces topmost/hide menu entries", async () =>
+{
+    var ordered = new AppSettings().WithServiceOrder([ServiceId.Claude, ServiceId.Claude, ServiceId.Antigravity]);
+    Assert(ordered.GetNormalizedServiceOrder().SequenceEqual([ServiceId.Claude, ServiceId.Antigravity, ServiceId.Codex]), "deduplicates and appends missing service");
+    Assert(ordered.GetNormalizedVisibleServices().SequenceEqual([ServiceId.Antigravity, ServiceId.Codex]), "reorders default visible services without revealing hidden ones");
+
+    var withClaude = ordered.WithServiceVisibility(ServiceId.Claude, true);
+    Assert(withClaude.GetNormalizedVisibleServices().SequenceEqual([ServiceId.Claude, ServiceId.Antigravity, ServiceId.Codex]), "newly enabled service uses custom order");
+
+    var claudeHiddenAgain = withClaude.WithServiceVisibility(ServiceId.Claude, false);
+    Assert(claudeHiddenAgain.GetNormalizedServiceOrder().SequenceEqual([ServiceId.Claude, ServiceId.Antigravity, ServiceId.Codex]), "hiding keeps custom order slot");
+
+    var json = JsonSerializer.Serialize(withClaude, AtomicJsonStore.SerializerOptions);
+    var reloaded = JsonSerializer.Deserialize<AppSettings>(json, AtomicJsonStore.SerializerOptions)!;
+    Assert(reloaded.GetNormalizedServiceOrder().SequenceEqual([ServiceId.Claude, ServiceId.Antigravity, ServiceId.Codex]), "serviceOrder JSON round-trip");
+    Assert(reloaded.GetNormalizedVisibleServices().SequenceEqual([ServiceId.Claude, ServiceId.Antigravity, ServiceId.Codex]), "visibleServices JSON round-trip");
+
+    var emptyVisible = new AppSettings { ServiceOrder = [ServiceId.Antigravity, ServiceId.Claude, ServiceId.Codex], VisibleServices = [] };
+    Assert(emptyVisible.GetNormalizedVisibleServices().SequenceEqual([ServiceId.Antigravity]), "empty visible list falls back to first ordered service");
+
+    await RunOnStaAsync(() =>
+    {
+        if (System.Windows.Application.Current is null)
+        {
+            _ = new CreditShow.App();
+        }
+
+        var currentSettings = new AppSettings().WithServiceVisibility(ServiceId.Claude, true);
+        var vm = new MainViewModel(
+            currentSettings.GetNormalizedVisibleServices(),
+            () => baseNow,
+            () => cst,
+            serviceOrder: currentSettings.GetNormalizedServiceOrder());
+        ProviderSnapshot MakeSnap(ServiceId id, int groupCount = 1) => new()
+        {
+            Service = id,
+            DisplayName = QuotaMath.GetDefaultDisplayName(id),
+            State = ProviderState.Ok,
+            CapturedAtUtc = baseNow,
+            Groups = Enumerable.Range(0, groupCount).Select(i => new QuotaGroupSnapshot
+            {
+                Id = $"g{i}",
+                Name = $"Group {i}",
+                Windows = [new QuotaWindowSnapshot { WindowKind = QuotaWindowKind.FiveHour, DurationMinutes = QuotaMath.FiveHourMinutes, RemainingPercent = 80 }]
+            }).ToList()
+        };
+
+        vm.UpdateSnapshots([MakeSnap(ServiceId.Codex), MakeSnap(ServiceId.Antigravity, groupCount: 2), MakeSnap(ServiceId.Claude)]);
+        var trackedItem = vm.OrderItems.Single(item => item.Service == ServiceId.Antigravity);
+        double? observedFirstTopMarginOnLastMove = null;
+        System.Windows.Visibility? observedFirstDividerOnLastMove = null;
+        vm.Discs.CollectionChanged += (_, _) =>
+        {
+            if (vm.Discs.Count > 0 && vm.Discs[0].Data.Key.Service == ServiceId.Antigravity)
+            {
+                observedFirstTopMarginOnLastMove = vm.Discs[0].Data.VerticalItemMargin.Top;
+                observedFirstDividerOnLastMove = vm.Discs[0].Data.SeparatorVisibility;
+            }
+        };
+
+        IReadOnlyList<ServiceId>? callbackOrder = null;
+        MainWindow? window = null;
+        window = new MainWindow(
+            vm,
+            currentSettings,
+            s => currentSettings = s,
+            () => Task.CompletedTask,
+            (_, _) => { },
+            _ => { },
+            () => { },
+            _ => Task.CompletedTask,
+            setServiceOrderAction: next =>
+            {
+                callbackOrder = next;
+                currentSettings = currentSettings.WithServiceOrder(next);
+                vm.SetServiceOrder(currentSettings.GetNormalizedServiceOrder(), currentSettings.GetNormalizedVisibleServices());
+                window!.ApplyServiceOrderSettings(currentSettings);
+            });
+
+        var menu = (System.Windows.Controls.ContextMenu)window.FindName("DockContextMenu");
+        var headers = menu.Items.OfType<System.Windows.Controls.MenuItem>().Select(m => m.Header?.ToString()).ToList();
+        Assert(headers.Contains("自定义排序"), "dock context menu includes 自定义排序");
+        Assert(!headers.Contains("置顶显示"), "dock context menu removes 置顶显示");
+        Assert(!headers.Contains("收起到托盘"), "dock context menu removes 收起到托盘");
+
+        var orderPopup = (System.Windows.Controls.Primitives.Popup)window.FindName("OrderPopup");
+        var orderCard = (System.Windows.Controls.Border)orderPopup.Child;
+        orderPopup.Child = null;
+        orderCard.DataContext = vm;
+        orderCard.Measure(new System.Windows.Size(240, double.PositiveInfinity));
+        orderCard.Arrange(new System.Windows.Rect(0, 0, orderCard.DesiredSize.Width, orderCard.DesiredSize.Height));
+        orderCard.UpdateLayout();
+
+        var arrowButtons = new List<System.Windows.Controls.Button>();
+        void CollectButtons(System.Windows.DependencyObject root)
+        {
+            var count = System.Windows.Media.VisualTreeHelper.GetChildrenCount(root);
+            for (var i = 0; i < count; i++)
+            {
+                var child = System.Windows.Media.VisualTreeHelper.GetChild(root, i);
+                if (child is System.Windows.Controls.Button btn
+                    && System.Windows.Automation.AutomationProperties.GetName(btn) is "上移" or "下移")
+                {
+                    arrowButtons.Add(btn);
+                }
+
+                CollectButtons(child);
+            }
+        }
+
+        CollectButtons(orderCard);
+        AssertEqual(0, arrowButtons.Count, "order popup omits arrow buttons for direct drag sorting");
+
+        var itemsControl = (System.Windows.Controls.ItemsControl)window.FindName("OrderItemsControl");
+        var slot0 = (System.Windows.FrameworkElement)itemsControl.ItemContainerGenerator.ContainerFromIndex(0);
+        var slot1 = (System.Windows.FrameworkElement)itemsControl.ItemContainerGenerator.ContainerFromIndex(1);
+        var slot2 = (System.Windows.FrameworkElement)itemsControl.ItemContainerGenerator.ContainerFromIndex(2);
+        var stride = slot1.TranslatePoint(new System.Windows.Point(0, 0), itemsControl).Y
+            - slot0.TranslatePoint(new System.Windows.Point(0, 0), itemsControl).Y;
+        var halfRow = slot1.ActualHeight / 2.0;
+
+        Assert(window.BeginOrderDrag(ServiceId.Antigravity, stride + halfRow), "begin drag on Antigravity");
+        window.UpdateOrderDrag(halfRow - 2.0);
+        Assert(callbackOrder is not null && callbackOrder.SequenceEqual([ServiceId.Antigravity, ServiceId.Codex, ServiceId.Claude]), "dragging Antigravity upward moves it first");
+        Assert(vm.Discs.Select(d => d.Data.Key.Service).SequenceEqual([ServiceId.Antigravity, ServiceId.Antigravity, ServiceId.Codex, ServiceId.Claude]), "discs reordered immediately");
+        AssertEqual(0.0, observedFirstTopMarginOnLastMove, "new first disc top margin already updated during CollectionChanged");
+        AssertEqual(System.Windows.Visibility.Collapsed, observedFirstDividerOnLastMove, "new first disc divider already collapsed during CollectionChanged");
+        Assert(ReferenceEquals(trackedItem, vm.OrderItems[0]), "OrderItems moves existing instance in place");
+        Assert(currentSettings.GetNormalizedServiceOrder().SequenceEqual([ServiceId.Antigravity, ServiceId.Codex, ServiceId.Claude]), "settings updated and saved");
+
+        var slot2Center = slot2.TranslatePoint(new System.Windows.Point(0, 0), itemsControl).Y + halfRow;
+        window.UpdateOrderDrag(slot2Center);
+        Assert(vm.ServiceOrder.SequenceEqual([ServiceId.Codex, ServiceId.Claude, ServiceId.Antigravity]), "continuous drag moves Antigravity to last slot");
+        window.EndOrderRowDrag(animateSettle: false, releaseCapture: true);
+        Assert(vm.OrderItems.All(item => !item.IsDragging), "dragging flag cleared on release");
+
+        window.SyncServiceMenuItems(vm.ServiceOrder, vm.VisibleServices);
+        var topThree = menu.Items.Cast<object>().Take(3).Cast<System.Windows.Controls.MenuItem>().Select(m => m.Header?.ToString()).ToList();
+        Assert(topThree.SequenceEqual(["Codex", "Claude", "Antigravity"]), "context menu service checkboxes follow custom order");
+        Assert(menu.Items[3] is System.Windows.Controls.Separator, "separator remains after the three service items");
     });
 });
 

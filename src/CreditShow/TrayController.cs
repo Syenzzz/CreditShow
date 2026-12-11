@@ -12,8 +12,6 @@ namespace CreditShow;
 public sealed class TrayController : IDisposable
 {
     private readonly Forms.NotifyIcon _notifyIcon;
-    private readonly Forms.ToolStripMenuItem _toggleVisibilityItem;
-    private readonly Forms.ToolStripMenuItem _topmostItem;
     private readonly Forms.ToolStripMenuItem _snapItem;
     private readonly Forms.ToolStripMenuItem _launchAtStartupItem;
     private readonly Forms.ToolStripMenuItem _checkUpdatesItem;
@@ -27,17 +25,16 @@ public sealed class TrayController : IDisposable
     private bool _disposed;
 
     public TrayController(
-        Func<bool> isWindowVisible,
-        Func<bool> isTopmost,
         Func<bool> isSnapToEdge,
         Func<bool> isLaunchAtStartup,
+        Func<IReadOnlyList<ServiceId>> getServiceOrder,
         Func<IReadOnlyList<ServiceId>> getVisibleServices,
         Action<ServiceId, bool> onSetServiceVisibility,
         Func<string?> getAntigravityPlan,
         Action<string?> onSetAntigravityPlan,
-        Action onToggleVisibility,
+        Action onShowWindow,
         Action onRefresh,
-        Action onToggleTopmost,
+        Action onOpenCustomOrder,
         Action onToggleSnapToEdge,
         Action onToggleLaunchAtStartup,
         Func<string> getUpdateMenuLabel,
@@ -76,30 +73,42 @@ public sealed class TrayController : IDisposable
         menu.Items.Add(planMenu);
 
         var refreshItem = new Forms.ToolStripMenuItem("立即刷新", null, (_, _) => onRefresh());
-        _topmostItem = new Forms.ToolStripMenuItem("置顶显示", null, (_, _) => onToggleTopmost());
+        var customOrderItem = new Forms.ToolStripMenuItem("自定义排序", null, (_, _) => onOpenCustomOrder());
         _snapItem = new Forms.ToolStripMenuItem("贴边吸附", null, (_, _) => onToggleSnapToEdge());
         _launchAtStartupItem = new Forms.ToolStripMenuItem("开机自启", null, (_, _) => onToggleLaunchAtStartup());
         _checkUpdatesItem = new Forms.ToolStripMenuItem(getUpdateMenuLabel(), null, (_, _) => onCheckUpdates());
-        _toggleVisibilityItem = new Forms.ToolStripMenuItem("收起到托盘", null, (_, _) => onToggleVisibility());
         var exitItem = new Forms.ToolStripMenuItem("退出", null, (_, _) => onExit());
 
         menu.Items.AddRange(
         [
             new Forms.ToolStripSeparator(),
             refreshItem,
-            _topmostItem,
+            customOrderItem,
             _snapItem,
             _launchAtStartupItem,
             _checkUpdatesItem,
             new Forms.ToolStripSeparator(),
-            _toggleVisibilityItem,
             exitItem
         ]);
         menu.Opening += (_, _) =>
         {
+            var order = getServiceOrder();
             var visible = getVisibleServices();
-            foreach (var (service, item) in _serviceItems)
+            for (var targetIndex = 0; targetIndex < order.Count; targetIndex++)
             {
+                var service = order[targetIndex];
+                if (!_serviceItems.TryGetValue(service, out var item))
+                {
+                    continue;
+                }
+
+                var currentIndex = menu.Items.IndexOf(item);
+                if (currentIndex >= 0 && currentIndex != targetIndex)
+                {
+                    menu.Items.RemoveAt(currentIndex);
+                    menu.Items.Insert(targetIndex, item);
+                }
+
                 var isShown = visible.Contains(service);
                 item.Checked = isShown;
                 item.Enabled = !isShown || visible.Count > 1;
@@ -111,8 +120,6 @@ public sealed class TrayController : IDisposable
                 item.Checked = string.Equals(plan, currentPlan, StringComparison.OrdinalIgnoreCase);
             }
 
-            _toggleVisibilityItem.Text = isWindowVisible() ? "收起到托盘" : "显示浮窗";
-            _topmostItem.Checked = isTopmost();
             _snapItem.Checked = isSnapToEdge();
             _launchAtStartupItem.Checked = isLaunchAtStartup();
             _checkUpdatesItem.Text = getUpdateMenuLabel();
@@ -129,7 +136,7 @@ public sealed class TrayController : IDisposable
         {
             if (e.Button == Forms.MouseButtons.Left)
             {
-                onToggleVisibility();
+                onShowWindow();
             }
         };
         _notifyIcon.BalloonTipClicked += (_, _) =>

@@ -89,6 +89,46 @@ public sealed class RingDiscItem(RingDiscViewModel data) : INotifyPropertyChange
     public event PropertyChangedEventHandler? PropertyChanged;
 }
 
+public sealed class ServiceOrderItem(ServiceId service, string displayName) : INotifyPropertyChanged
+{
+    private bool _isVisible;
+    private bool _isDragging;
+
+    public ServiceId Service { get; } = service;
+    public string DisplayName { get; } = displayName;
+
+    public bool IsVisible
+    {
+        get => _isVisible;
+        set
+        {
+            if (_isVisible != value)
+            {
+                _isVisible = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsVisible)));
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(LabelOpacity)));
+            }
+        }
+    }
+
+    public double LabelOpacity => _isVisible ? 1.0 : 0.45;
+
+    public bool IsDragging
+    {
+        get => _isDragging;
+        set
+        {
+            if (_isDragging != value)
+            {
+                _isDragging = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsDragging)));
+            }
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+}
+
 public sealed class MainViewModel : INotifyPropertyChanged
 {
     internal static readonly RingLayerState HiddenRing = new(RingVisualMode.Hidden, 0, MonoPalette.TrackOuter, MonoPalette.TrackOuter);
@@ -98,6 +138,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private readonly Dictionary<ServiceId, ProviderSnapshot> _latest = new();
     private readonly Func<DateTimeOffset> _clock;
     private readonly Func<TimeZoneInfo> _timeZoneProvider;
+    private IReadOnlyList<ServiceId> _serviceOrder = AppSettings.AllServices;
     private IReadOnlyList<ServiceId> _visibleServices = AppSettings.DefaultVisibleServices;
     private string? _antigravityPlanOverride;
     private bool _isRefreshing;
@@ -107,9 +148,11 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private (ServiceId Service, string? GroupId)? _activeDiscKey;
 
     public ObservableCollection<RingDiscItem> Discs { get; } = [];
+    public ObservableCollection<ServiceOrderItem> OrderItems { get; } = [];
     public TrayRingSummary TraySummary { get; private set; } = new(null, null, null, TrayRingSeverity.NoData, "CreditShow");
     public event Action<TrayRingSummary>? TraySummaryChanged;
 
+    public IReadOnlyList<ServiceId> ServiceOrder => _serviceOrder;
     public IReadOnlyList<ServiceId> VisibleServices => _visibleServices;
     public string? AntigravityPlanOverride => _antigravityPlanOverride;
 
@@ -178,17 +221,34 @@ public sealed class MainViewModel : INotifyPropertyChanged
         IReadOnlyList<ServiceId>? visibleServices = null,
         Func<DateTimeOffset>? clock = null,
         Func<TimeZoneInfo>? timeZoneProvider = null,
-        string? antigravityPlanOverride = null)
+        string? antigravityPlanOverride = null,
+        IReadOnlyList<ServiceId>? serviceOrder = null)
     {
+        if (serviceOrder is not null)
+        {
+            _serviceOrder = AppSettings.NormalizeServiceOrder(serviceOrder);
+        }
+        else if (visibleServices is { Count: > 0 })
+        {
+            _serviceOrder = AppSettings.NormalizeServiceOrder(visibleServices);
+        }
+
         if (visibleServices is { Count: > 0 })
         {
-            var normalized = AppSettings.AllServices.Where(visibleServices.Contains).ToArray();
-            _visibleServices = normalized.Length > 0 ? normalized : [ServiceId.Codex];
+            var normalized = serviceOrder is not null
+                ? _serviceOrder.Where(visibleServices.Contains).ToArray()
+                : NormalizeOrderedVisibleServices(visibleServices, _serviceOrder);
+            _visibleServices = normalized.Length > 0 ? normalized : [_serviceOrder[0]];
+        }
+        else
+        {
+            _visibleServices = _serviceOrder.Where(AppSettings.DefaultVisibleServices.Contains).ToArray();
         }
 
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
         _timeZoneProvider = timeZoneProvider ?? (() => TimeZoneInfo.Local);
         _antigravityPlanOverride = AppSettings.NormalizeAntigravityPlanLabel(antigravityPlanOverride);
+        SyncOrderItems();
     }
 
     public void SetAntigravityPlanOverride(string? planLabel)
@@ -203,9 +263,57 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public void SetDisplayFilter(IReadOnlyList<ServiceId> services)
     {
-        var normalized = AppSettings.AllServices.Where(services.Contains).ToArray();
-        _visibleServices = normalized.Length > 0 ? normalized : [ServiceId.Codex];
+        _visibleServices = NormalizeOrderedVisibleServices(services, _serviceOrder);
+        SyncOrderItems();
         RebuildDiscs();
+    }
+
+    public void SetServiceOrder(IReadOnlyList<ServiceId> serviceOrder, IReadOnlyList<ServiceId>? visibleServices = null)
+    {
+        _serviceOrder = AppSettings.NormalizeServiceOrder(serviceOrder);
+        var source = visibleServices ?? _visibleServices;
+        var ordered = _serviceOrder.Where(source.Contains).ToArray();
+        _visibleServices = ordered.Length > 0 ? ordered : [_serviceOrder[0]];
+        SyncOrderItems();
+        RebuildDiscs();
+    }
+
+    private static ServiceId[] NormalizeOrderedVisibleServices(IReadOnlyList<ServiceId> services, IReadOnlyList<ServiceId> fallbackOrder)
+    {
+        var result = new List<ServiceId>(AppSettings.AllServices.Length);
+        foreach (var service in services)
+        {
+            if (AppSettings.AllServices.Contains(service) && !result.Contains(service))
+            {
+                result.Add(service);
+            }
+        }
+
+        return result.Count > 0 ? [.. result] : [fallbackOrder[0]];
+    }
+
+    private void SyncOrderItems()
+    {
+        for (var index = 0; index < _serviceOrder.Count; index++)
+        {
+            var service = _serviceOrder[index];
+            var existing = OrderItems.FirstOrDefault(item => item.Service == service);
+            if (existing is null)
+            {
+                existing = new ServiceOrderItem(service, QuotaMath.GetDefaultDisplayName(service));
+                OrderItems.Insert(index, existing);
+            }
+            else
+            {
+                var oldIndex = OrderItems.IndexOf(existing);
+                if (oldIndex != index)
+                {
+                    OrderItems.Move(oldIndex, index);
+                }
+            }
+
+            existing.IsVisible = _visibleServices.Contains(service);
+        }
     }
 
     public void UpdateSnapshot(ProviderSnapshot snapshot)
@@ -262,6 +370,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
             }
         }
 
+        foreach (var next in nextDiscs)
+        {
+            var existing = Discs.FirstOrDefault(disc => disc.Data.Key == next.Key);
+            existing?.Update(next);
+        }
+
         for (var index = 0; index < nextDiscs.Count; index++)
         {
             var next = nextDiscs[index];
@@ -277,8 +391,6 @@ public sealed class MainViewModel : INotifyPropertyChanged
             {
                 Discs.Move(oldIndex, index);
             }
-
-            existing.Update(next);
         }
 
         if (_activeDiscKey is { } activeKey)

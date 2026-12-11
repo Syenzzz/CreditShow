@@ -105,8 +105,36 @@ public sealed record AppSettings
     public DockEdge DockedEdge { get; init; } = DockEdge.Right;
     public int AutoRefreshMinutes { get; init; } = 5;
     public List<ServiceId>? VisibleServices { get; init; }
+    public List<ServiceId>? ServiceOrder { get; init; }
     public string? AntigravityPlanLabel { get; init; }
     public string? IgnoredUpdateVersion { get; init; }
+
+    public static IReadOnlyList<ServiceId> NormalizeServiceOrder(IReadOnlyList<ServiceId>? order)
+    {
+        var normalized = new List<ServiceId>(AllServices.Length);
+        if (order is not null)
+        {
+            foreach (var service in order)
+            {
+                if (AllServices.Contains(service) && !normalized.Contains(service))
+                {
+                    normalized.Add(service);
+                }
+            }
+        }
+
+        foreach (var service in AllServices)
+        {
+            if (!normalized.Contains(service))
+            {
+                normalized.Add(service);
+            }
+        }
+
+        return normalized;
+    }
+
+    public IReadOnlyList<ServiceId> GetNormalizedServiceOrder() => NormalizeServiceOrder(ServiceOrder);
 
     public static string? NormalizeAntigravityPlanLabel(string? raw)
     {
@@ -121,15 +149,12 @@ public sealed record AppSettings
 
     public IReadOnlyList<ServiceId> GetNormalizedVisibleServices()
     {
-        if (VisibleServices is null)
-        {
-            return DefaultVisibleServices;
-        }
-
-        var normalized = AllServices
-            .Where(s => VisibleServices.Contains(s))
+        var order = GetNormalizedServiceOrder();
+        IReadOnlyCollection<ServiceId> source = VisibleServices ?? (IReadOnlyCollection<ServiceId>)DefaultVisibleServices;
+        var normalized = order
+            .Where(source.Contains)
             .ToArray();
-        return normalized.Length > 0 ? normalized : [ServiceId.Codex];
+        return normalized.Length > 0 ? normalized : [order[0]];
     }
 
     public AppSettings WithServiceVisibility(ServiceId service, bool visible)
@@ -147,8 +172,25 @@ public sealed record AppSettings
             current.Remove(service);
         }
 
-        var ordered = AllServices.Where(s => current.Contains(s)).ToList();
+        var ordered = GetNormalizedServiceOrder().Where(current.Contains).ToList();
         return this with { VisibleServices = ordered };
+    }
+
+    public AppSettings WithServiceOrder(IReadOnlyList<ServiceId> order)
+    {
+        var normalizedOrder = NormalizeServiceOrder(order).ToList();
+        IReadOnlyCollection<ServiceId> source = VisibleServices ?? (IReadOnlyCollection<ServiceId>)DefaultVisibleServices;
+        var orderedVisible = normalizedOrder.Where(source.Contains).ToList();
+        if (orderedVisible.Count == 0)
+        {
+            orderedVisible.Add(normalizedOrder[0]);
+        }
+
+        return this with
+        {
+            ServiceOrder = normalizedOrder,
+            VisibleServices = orderedVisible
+        };
     }
 }
 

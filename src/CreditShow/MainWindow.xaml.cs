@@ -8,6 +8,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Threading;
 using CreditShow.Controls;
 using CreditShow.Core;
 using CreditShow.ViewModels;
@@ -52,6 +53,7 @@ public partial class MainWindow : Window
     private readonly Action<AppSettings> _saveSettings;
     private readonly Func<Task> _refreshAction;
     private readonly Action<ServiceId, bool> _setServiceVisibilityAction;
+    private readonly Action<IReadOnlyList<ServiceId>>? _setServiceOrderAction;
     private readonly Action<string?> _setAntigravityPlanAction;
     private readonly Action _exitAction;
     private readonly Func<bool, Task> _setClaudeConnection;
@@ -80,6 +82,13 @@ public partial class MainWindow : Window
     private MotionMode _motionMode = MotionMode.Idle;
     private bool _dragPending;
     private bool _didDrag;
+    private ServiceId? _draggingOrderService;
+    private double _dragOrderStartY;
+    private double _dragOrderGrabOffsetY;
+    private double _dragOrderRowStride;
+    private double[] _dragOrderSlotTops = [];
+    private double _dragOrderOffsetY;
+    private bool _isDraggingOrderRow;
     private bool _isHovered;
     private bool _renderHooked;
     private bool _snapImpactPlayed;
@@ -156,7 +165,8 @@ public partial class MainWindow : Window
         Action exitAction,
         Func<bool, Task> setClaudeConnection,
         Func<string>? getUpdateMenuLabel = null,
-        Func<Task>? checkUpdatesAction = null)
+        Func<Task>? checkUpdatesAction = null,
+        Action<IReadOnlyList<ServiceId>>? setServiceOrderAction = null)
     {
         _viewModel = viewModel;
         _currentSettings = initialSettings;
@@ -170,6 +180,7 @@ public partial class MainWindow : Window
         _saveSettings = saveSettings;
         _refreshAction = refreshAction;
         _setServiceVisibilityAction = setServiceVisibilityAction;
+        _setServiceOrderAction = setServiceOrderAction;
         _setAntigravityPlanAction = setAntigravityPlanAction;
         _exitAction = exitAction;
         _setClaudeConnection = setClaudeConnection;
@@ -322,6 +333,7 @@ public partial class MainWindow : Window
     public void HideToTray()
     {
         DetailPopup.IsOpen = false;
+        OrderPopup.IsOpen = false;
         _dragPending = false;
         if (_motionMode is MotionMode.Peeling or MotionMode.FreeDrag)
         {
@@ -341,6 +353,22 @@ public partial class MainWindow : Window
     {
         _currentSettings = _currentSettings with { VisibleServices = settings.VisibleServices };
         PersistPlacement();
+    }
+
+    public void ApplyServiceOrderSettings(AppSettings settings)
+    {
+        _currentSettings = _currentSettings with
+        {
+            ServiceOrder = settings.ServiceOrder,
+            VisibleServices = settings.VisibleServices
+        };
+        if (IsLoaded && double.IsFinite(_winX) && double.IsFinite(_winY))
+        {
+            PersistPlacement();
+            return;
+        }
+
+        _saveSettings(_currentSettings);
     }
 
     public void ApplyAntigravityPlan(string? planLabel)
@@ -433,6 +461,7 @@ public partial class MainWindow : Window
             Topmost = _viewModel.IsTopmost,
             DockedEdge = _currentEdge,
             VisibleServices = _viewModel.VisibleServices.ToList(),
+            ServiceOrder = _viewModel.ServiceOrder.ToList(),
             AntigravityPlanLabel = _viewModel.AntigravityPlanOverride
         };
         _saveSettings(_currentSettings);
@@ -646,7 +675,8 @@ public partial class MainWindow : Window
 
     private void Window_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (DetailPopup.IsOpen && DetailPopup.Child is DependencyObject popupRoot && IsDescendantOf(e.OriginalSource as DependencyObject, popupRoot))
+        if ((DetailPopup.IsOpen && DetailPopup.Child is DependencyObject popupRoot && IsDescendantOf(e.OriginalSource as DependencyObject, popupRoot))
+            || (OrderPopup.IsOpen && OrderPopup.Child is DependencyObject orderRoot && IsDescendantOf(e.OriginalSource as DependencyObject, orderRoot)))
         {
             return;
         }
@@ -727,6 +757,7 @@ public partial class MainWindow : Window
         _dragPending = false;
         _didDrag = true;
         DetailPopup.IsOpen = false;
+        OrderPopup.IsOpen = false;
         _winX = Left;
         _winY = Top;
         _winVelX = 0;
@@ -2017,26 +2048,14 @@ public partial class MainWindow : Window
             return;
         }
 
+        OrderPopup.IsOpen = false;
         if (DetailPopup.IsOpen && ReferenceEquals(DetailPopup.PlacementTarget, element))
         {
             DetailPopup.IsOpen = false;
             return;
         }
 
-        var placement = ResolvePopupPlacement();
-        DetailPopup.Placement = placement;
-        DetailPopup.HorizontalOffset = placement switch
-        {
-            PlacementMode.Right => 10,
-            PlacementMode.Left => -10,
-            _ => 0
-        };
-        DetailPopup.VerticalOffset = placement switch
-        {
-            PlacementMode.Bottom => 10,
-            PlacementMode.Top => -10,
-            _ => 0
-        };
+        ConfigurePopupPlacement(DetailPopup, element);
 
         var wasOpen = DetailPopup.IsOpen;
         var prevCenter = _lastPopupTargetCenter;
@@ -2044,7 +2063,6 @@ public partial class MainWindow : Window
         _lastPopupTargetCenter = nextCenter;
 
         _viewModel.SelectDetail(disc);
-        DetailPopup.PlacementTarget = element;
         if (wasOpen)
         {
             var switchDirX = prevCenter.HasValue ? Math.Sign(nextCenter.X - prevCenter.Value.X) : 0;
@@ -2074,14 +2092,373 @@ public partial class MainWindow : Window
         PlayPopupEntrance(isSwitch: false, switchDirX: 0, switchDirY: 0);
     }
 
-    private void PlayPopupEntrance(bool isSwitch, int switchDirX, int switchDirY)
+    private void ConfigurePopupPlacement(Popup popup, UIElement target)
+    {
+        var placement = ResolvePopupPlacement();
+        popup.Placement = placement;
+        popup.HorizontalOffset = placement switch
+        {
+            PlacementMode.Right => 10,
+            PlacementMode.Left => -10,
+            _ => 0
+        };
+        popup.VerticalOffset = placement switch
+        {
+            PlacementMode.Bottom => 10,
+            PlacementMode.Top => -10,
+            _ => 0
+        };
+        popup.PlacementTarget = target;
+    }
+
+    public void OpenOrderPopup()
+    {
+        DetailPopup.IsOpen = false;
+        ConfigurePopupPlacement(OrderPopup, HitBody);
+        if (IsVisible)
+        {
+            Activate();
+        }
+
+        OrderPopup.IsOpen = true;
+    }
+
+    private void OrderPopup_Opened(object? sender, EventArgs e)
+    {
+        PlayCardEntrance(OrderCard, OrderPopupScale, OrderPopupTranslate, OrderPopup.Placement, isSwitch: false, switchDirX: 0, switchDirY: 0);
+        OrderCard.Focus();
+    }
+
+    private void OrderPopup_Closed(object? sender, EventArgs e)
+    {
+        EndOrderRowDrag(animateSettle: false, releaseCapture: true);
+        OrderPopup.PlacementTarget = null;
+    }
+
+    private void OrderCloseButton_Click(object sender, RoutedEventArgs e) => OrderPopup.IsOpen = false;
+
+    private void OrderListHost_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        var item = FindOrderItemFromSource(e.OriginalSource as DependencyObject);
+        if (item is null)
+        {
+            return;
+        }
+
+        var pointerY = e.GetPosition(OrderItemsControl).Y;
+        if (!BeginOrderDrag(item.Service, pointerY))
+        {
+            return;
+        }
+
+        OrderListHost.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void OrderListHost_PreviewMouseMove(object sender, WpfMouseEventArgs e)
+    {
+        if (!_draggingOrderService.HasValue)
+        {
+            return;
+        }
+
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            EndOrderRowDrag(animateSettle: true, releaseCapture: true);
+            return;
+        }
+
+        UpdateOrderDrag(e.GetPosition(OrderItemsControl).Y);
+    }
+
+    private void OrderListHost_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_draggingOrderService.HasValue)
+        {
+            EndOrderRowDrag(animateSettle: true, releaseCapture: true);
+            e.Handled = true;
+        }
+    }
+
+    private void OrderListHost_LostMouseCapture(object sender, WpfMouseEventArgs e)
+    {
+        if (_draggingOrderService.HasValue)
+        {
+            EndOrderRowDrag(animateSettle: true, releaseCapture: false);
+        }
+    }
+
+    internal bool BeginOrderDrag(ServiceId service, double pointerY)
+    {
+        var count = OrderItemsControl.Items.Count;
+        var currentIndex = IndexOfOrderService(service);
+        if (count < 2 || currentIndex < 0)
+        {
+            return false;
+        }
+
+        var slotTops = new double[count];
+        double rowHeight = 0;
+        for (var i = 0; i < count; i++)
+        {
+            if (OrderItemsControl.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement container)
+            {
+                return false;
+            }
+
+            slotTops[i] = container.TranslatePoint(new WpfPoint(0, 0), OrderItemsControl).Y;
+            if (i == currentIndex)
+            {
+                rowHeight = container.ActualHeight;
+            }
+        }
+
+        var stride = slotTops[1] - slotTops[0];
+        if (stride <= 0 || rowHeight <= 0)
+        {
+            return false;
+        }
+
+        _draggingOrderService = service;
+        _dragOrderStartY = pointerY;
+        _dragOrderSlotTops = slotTops;
+        _dragOrderRowStride = stride;
+        _dragOrderGrabOffsetY = pointerY - slotTops[currentIndex];
+        _dragOrderOffsetY = 0;
+        _isDraggingOrderRow = false;
+        return true;
+    }
+
+    internal void UpdateOrderDrag(double pointerY)
+    {
+        if (_draggingOrderService is not { } dragging || _dragOrderSlotTops.Length < 2 || _dragOrderRowStride <= 0)
+        {
+            return;
+        }
+
+        if (!_isDraggingOrderRow)
+        {
+            if (Math.Abs(pointerY - _dragOrderStartY) < 3.0)
+            {
+                return;
+            }
+
+            _isDraggingOrderRow = true;
+            OrderListHost.Cursor = System.Windows.Input.Cursors.SizeNS;
+            SetDraggingOrderRowVisual(dragging);
+        }
+
+        var currentIndex = IndexOfOrderService(dragging);
+        if (currentIndex < 0 || currentIndex >= _dragOrderSlotTops.Length)
+        {
+            return;
+        }
+
+        var maxTop = Math.Max(0.0, _dragOrderSlotTops[^1]);
+        var desiredTop = Math.Clamp(pointerY - _dragOrderGrabOffsetY, -4.0, maxTop + 4.0);
+        var targetIndex = Math.Clamp((int)Math.Round(desiredTop / _dragOrderRowStride), 0, _dragOrderSlotTops.Length - 1);
+
+        if (targetIndex != currentIndex)
+        {
+            var previousTops = new Dictionary<ServiceId, double>(_viewModel.ServiceOrder.Count);
+            for (var i = 0; i < _viewModel.ServiceOrder.Count && i < _dragOrderSlotTops.Length; i++)
+            {
+                previousTops[_viewModel.ServiceOrder[i]] = _dragOrderSlotTops[i];
+            }
+
+            MoveServiceToIndex(dragging, targetIndex);
+            OrderItemsControl.UpdateLayout();
+            currentIndex = IndexOfOrderService(dragging);
+
+            if (SystemParameters.ClientAreaAnimation)
+            {
+                var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                var duration = TimeSpan.FromMilliseconds(155);
+                for (var i = 0; i < _viewModel.ServiceOrder.Count && i < _dragOrderSlotTops.Length; i++)
+                {
+                    var sibling = _viewModel.ServiceOrder[i];
+                    if (sibling == dragging || !previousTops.TryGetValue(sibling, out var oldTop))
+                    {
+                        continue;
+                    }
+
+                    var deltaY = oldTop - _dragOrderSlotTops[i];
+                    if (Math.Abs(deltaY) > 0.5 && TryGetOrderRowTransforms(i, out _, out var siblingTranslate))
+                    {
+                        siblingTranslate.BeginAnimation(TranslateTransform.YProperty, null);
+                        siblingTranslate.Y = 0;
+                        siblingTranslate.BeginAnimation(
+                            TranslateTransform.YProperty,
+                            new DoubleAnimation(deltaY, 0.0, duration) { EasingFunction = ease, FillBehavior = FillBehavior.Stop });
+                    }
+                }
+            }
+        }
+
+        if (currentIndex >= 0 && currentIndex < _dragOrderSlotTops.Length)
+        {
+            _dragOrderOffsetY = desiredTop - _dragOrderSlotTops[currentIndex];
+            if (TryGetOrderRowTransforms(currentIndex, out var scale, out var translate))
+            {
+                scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                translate.BeginAnimation(TranslateTransform.YProperty, null);
+                scale.ScaleX = 1.028;
+                scale.ScaleY = 1.028;
+                translate.Y = _dragOrderOffsetY;
+            }
+        }
+    }
+
+    internal void EndOrderRowDrag(bool animateSettle, bool releaseCapture)
+    {
+        var dragging = _draggingOrderService;
+        var wasDragging = _isDraggingOrderRow;
+        var lastOffsetY = _dragOrderOffsetY;
+
+        _draggingOrderService = null;
+        _isDraggingOrderRow = false;
+        _dragOrderOffsetY = 0;
+        _dragOrderSlotTops = [];
+        OrderListHost.Cursor = null;
+        SetDraggingOrderRowVisual(null);
+
+        if (dragging is { } released && wasDragging)
+        {
+            var releasedIndex = IndexOfOrderService(released);
+            if (releasedIndex >= 0 && TryGetOrderRowTransforms(releasedIndex, out var scale, out var translate))
+            {
+                scale.ScaleX = 1.0;
+                scale.ScaleY = 1.0;
+                translate.Y = 0.0;
+                if (animateSettle && SystemParameters.ClientAreaAnimation)
+                {
+                    var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                    var duration = TimeSpan.FromMilliseconds(145);
+                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(1.028, 1.0, duration) { EasingFunction = ease, FillBehavior = FillBehavior.Stop });
+                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(1.028, 1.0, duration) { EasingFunction = ease, FillBehavior = FillBehavior.Stop });
+                    if (Math.Abs(lastOffsetY) > 0.5)
+                    {
+                        translate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(lastOffsetY, 0.0, duration) { EasingFunction = ease, FillBehavior = FillBehavior.Stop });
+                    }
+                }
+            }
+        }
+
+        if (releaseCapture && OrderListHost.IsMouseCaptured)
+        {
+            OrderListHost.ReleaseMouseCapture();
+        }
+    }
+
+    private bool TryGetOrderRowTransforms(int index, out ScaleTransform scale, out TranslateTransform translate)
+    {
+        if (OrderItemsControl.ItemContainerGenerator.ContainerFromIndex(index) is DependencyObject container
+            && VisualTreeHelper.GetChildrenCount(container) > 0
+            && VisualTreeHelper.GetChild(container, 0) is Border border)
+        {
+            if (border.RenderTransform is not TransformGroup group
+                || group.IsFrozen
+                || group.Children.Count < 2
+                || group.Children[0] is not ScaleTransform s
+                || s.IsFrozen
+                || group.Children[1] is not TranslateTransform t
+                || t.IsFrozen)
+            {
+                s = new ScaleTransform(1, 1);
+                t = new TranslateTransform(0, 0);
+                border.RenderTransform = new TransformGroup { Children = { s, t } };
+            }
+
+            scale = s;
+            translate = t;
+            return true;
+        }
+
+        scale = null!;
+        translate = null!;
+        return false;
+    }
+
+    private static ServiceOrderItem? FindOrderItemFromSource(DependencyObject? node)
+    {
+        while (node is not null)
+        {
+            if (node is Border { Tag: ServiceOrderItem item })
+            {
+                return item;
+            }
+
+            node = node is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(node)
+                : LogicalTreeHelper.GetParent(node);
+        }
+
+        return null;
+    }
+
+    private void SetDraggingOrderRowVisual(ServiceId? activeService)
+    {
+        foreach (var entry in _viewModel.OrderItems)
+        {
+            entry.IsDragging = activeService.HasValue && entry.Service == activeService.Value;
+        }
+    }
+
+    private int IndexOfOrderService(ServiceId service)
+    {
+        var order = _viewModel.ServiceOrder;
+        for (var i = 0; i < order.Count; i++)
+        {
+            if (order[i] == service)
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private void MoveServiceToIndex(ServiceId service, int targetIndex)
+    {
+        var order = _viewModel.ServiceOrder.ToList();
+        var currentIndex = order.IndexOf(service);
+        var clamped = Math.Clamp(targetIndex, 0, order.Count - 1);
+        if (currentIndex < 0 || currentIndex == clamped)
+        {
+            return;
+        }
+
+        order.RemoveAt(currentIndex);
+        order.Insert(clamped, service);
+        if (_setServiceOrderAction is not null)
+        {
+            _setServiceOrderAction(order);
+        }
+        else
+        {
+            _viewModel.SetServiceOrder(order);
+        }
+    }
+
+    private void PlayPopupEntrance(bool isSwitch, int switchDirX, int switchDirY) =>
+        PlayCardEntrance(PopupCard, PopupScale, PopupTranslate, DetailPopup.Placement, isSwitch, switchDirX, switchDirY);
+
+    private static void PlayCardEntrance(
+        FrameworkElement card,
+        ScaleTransform scale,
+        TranslateTransform translate,
+        PlacementMode placement,
+        bool isSwitch,
+        int switchDirX,
+        int switchDirY)
     {
         if (!SystemParameters.ClientAreaAnimation)
         {
             return;
         }
 
-        var (originX, originY, offsetX, offsetY) = DetailPopup.Placement switch
+        var (originX, originY, offsetX, offsetY) = placement switch
         {
             PlacementMode.Right => (0.0, 0.5, -9.0, 0.0),
             PlacementMode.Left => (1.0, 0.5, 9.0, 0.0),
@@ -2090,7 +2467,7 @@ public partial class MainWindow : Window
             _ => (0.5, 0.5, 0.0, 0.0)
         };
 
-        PopupCard.RenderTransformOrigin = new WpfPoint(originX, originY);
+        card.RenderTransformOrigin = new WpfPoint(originX, originY);
         var fadeDuration = TimeSpan.FromMilliseconds(isSwitch ? 120 : 145);
         var motionDuration = TimeSpan.FromMilliseconds(isSwitch ? 155 : 220);
         var fromOpacity = isSwitch ? 0.58 : 0.0;
@@ -2100,11 +2477,11 @@ public partial class MainWindow : Window
         var easeFade = new CubicEase { EasingMode = EasingMode.EaseOut };
         var easeSpring = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = isSwitch ? 0.12 : 0.22 };
 
-        PopupCard.BeginAnimation(OpacityProperty, new DoubleAnimation(fromOpacity, 1.0, fadeDuration) { EasingFunction = easeFade, FillBehavior = FillBehavior.Stop });
-        PopupScale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(fromScale, 1.0, motionDuration) { EasingFunction = easeSpring, FillBehavior = FillBehavior.Stop });
-        PopupScale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(fromScale, 1.0, motionDuration) { EasingFunction = easeSpring, FillBehavior = FillBehavior.Stop });
-        PopupTranslate.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(fromX, 0.0, motionDuration) { EasingFunction = easeSpring, FillBehavior = FillBehavior.Stop });
-        PopupTranslate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(fromY, 0.0, motionDuration) { EasingFunction = easeSpring, FillBehavior = FillBehavior.Stop });
+        card.BeginAnimation(OpacityProperty, new DoubleAnimation(fromOpacity, 1.0, fadeDuration) { EasingFunction = easeFade, FillBehavior = FillBehavior.Stop });
+        scale.BeginAnimation(ScaleTransform.ScaleXProperty, new DoubleAnimation(fromScale, 1.0, motionDuration) { EasingFunction = easeSpring, FillBehavior = FillBehavior.Stop });
+        scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(fromScale, 1.0, motionDuration) { EasingFunction = easeSpring, FillBehavior = FillBehavior.Stop });
+        translate.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(fromX, 0.0, motionDuration) { EasingFunction = easeSpring, FillBehavior = FillBehavior.Stop });
+        translate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(fromY, 0.0, motionDuration) { EasingFunction = easeSpring, FillBehavior = FillBehavior.Stop });
     }
 
     private PlacementMode ResolvePopupPlacement()
@@ -2157,14 +2534,39 @@ public partial class MainWindow : Window
     private void Window_ContextMenuOpening(object sender, ContextMenuEventArgs e)
     {
         DetailPopup.IsOpen = false;
-        var visible = _viewModel.VisibleServices;
-        SyncServiceMenuItem(MenuShowCodex, ServiceId.Codex, visible);
-        SyncServiceMenuItem(MenuShowAntigravity, ServiceId.Antigravity, visible);
-        SyncServiceMenuItem(MenuShowClaude, ServiceId.Claude, visible);
+        OrderPopup.IsOpen = false;
+        SyncServiceMenuItems(_viewModel.ServiceOrder, _viewModel.VisibleServices);
         SyncAntigravityPlanMenu(_viewModel.AntigravityPlanOverride);
-        MenuTopmost.IsChecked = _viewModel.IsTopmost;
         MenuSnapToEdge.IsChecked = _currentSettings.SnapToEdge;
         MenuCheckUpdates.Header = _getUpdateMenuLabel?.Invoke() ?? "检查更新";
+    }
+
+    internal void SyncServiceMenuItems(IReadOnlyList<ServiceId> order, IReadOnlyList<ServiceId> visible)
+    {
+        for (var targetIndex = 0; targetIndex < order.Count; targetIndex++)
+        {
+            var service = order[targetIndex];
+            var item = service switch
+            {
+                ServiceId.Codex => MenuShowCodex,
+                ServiceId.Antigravity => MenuShowAntigravity,
+                ServiceId.Claude => MenuShowClaude,
+                _ => null
+            };
+            if (item is null)
+            {
+                continue;
+            }
+
+            var currentIndex = DockContextMenu.Items.IndexOf(item);
+            if (currentIndex >= 0 && currentIndex != targetIndex)
+            {
+                DockContextMenu.Items.RemoveAt(currentIndex);
+                DockContextMenu.Items.Insert(targetIndex, item);
+            }
+
+            SyncServiceMenuItem(item, service, visible);
+        }
     }
 
     private static void SyncServiceMenuItem(WpfMenuItem item, ServiceId service, IReadOnlyList<ServiceId> visible)
@@ -2227,16 +2629,17 @@ public partial class MainWindow : Window
             await _checkUpdatesAction();
         }
     }
-    private void MenuToggleTopmost_Click(object sender, RoutedEventArgs e) => SetTopmost(MenuTopmost.IsChecked);
+    private void MenuCustomOrder_Click(object sender, RoutedEventArgs e) =>
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, OpenOrderPopup);
     private void MenuToggleSnap_Click(object sender, RoutedEventArgs e) => SetSnapToEdge(MenuSnapToEdge.IsChecked);
-    private void MenuHideToTray_Click(object sender, RoutedEventArgs e) => HideToTray();
     private void MenuExit_Click(object sender, RoutedEventArgs e) => _exitAction();
 
     private async void Window_KeyDown(object sender, WpfKeyEventArgs e)
     {
-        if (e.Key == Key.Escape && DetailPopup.IsOpen)
+        if (e.Key == Key.Escape && (DetailPopup.IsOpen || OrderPopup.IsOpen))
         {
             DetailPopup.IsOpen = false;
+            OrderPopup.IsOpen = false;
             e.Handled = true;
         }
         else if (e.Key == Key.F5 || (e.Key == Key.R && (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control))

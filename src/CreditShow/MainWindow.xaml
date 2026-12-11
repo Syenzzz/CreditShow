@@ -41,11 +41,10 @@
             </MenuItem>
             <Separator Style="{StaticResource FrostedMenuSeparatorStyle}" />
             <MenuItem Header="立即刷新" Style="{StaticResource FrostedMenuItemStyle}" Click="MenuRefresh_Click" />
-            <MenuItem x:Name="MenuTopmost" Header="置顶显示" IsCheckable="True" Style="{StaticResource FrostedMenuItemStyle}" Click="MenuToggleTopmost_Click" />
+            <MenuItem x:Name="MenuCustomOrder" Header="自定义排序" Style="{StaticResource FrostedMenuItemStyle}" Click="MenuCustomOrder_Click" />
             <MenuItem x:Name="MenuSnapToEdge" Header="贴边吸附" IsCheckable="True" Style="{StaticResource FrostedMenuItemStyle}" Click="MenuToggleSnap_Click" />
             <MenuItem x:Name="MenuCheckUpdates" Header="检查更新" Style="{StaticResource FrostedMenuItemStyle}" Click="MenuCheckUpdates_Click" />
             <Separator Style="{StaticResource FrostedMenuSeparatorStyle}" />
-            <MenuItem Header="收起到托盘" Style="{StaticResource FrostedMenuItemStyle}" Click="MenuHideToTray_Click" />
             <MenuItem Header="退出" Style="{StaticResource FrostedMenuItemStyle}" Click="MenuExit_Click" />
         </ContextMenu>
     </Window.ContextMenu>
@@ -305,6 +304,200 @@
                                             <Hyperlink Foreground="{StaticResource TextPrimaryBrush}" Click="OpenClaudeUsage_Click">打开用量页</Hyperlink>
                                         </TextBlock>
                                     </StackPanel>
+                                </StackPanel>
+                            </Grid>
+                        </Border>
+                    </Border>
+                </Popup>
+
+                <Popup x:Name="OrderPopup"
+                       StaysOpen="False"
+                       AllowsTransparency="True"
+                       Placement="Left"
+                       HorizontalOffset="-10"
+                       PopupAnimation="None"
+                       Opened="OrderPopup_Opened"
+                       Closed="OrderPopup_Closed">
+                    <Border x:Name="OrderCard"
+                            Background="{StaticResource PopupSurfaceBrush}"
+                            BorderBrush="{StaticResource OuterHairlineBrush}"
+                            BorderThickness="0.9"
+                            CornerRadius="15"
+                            Margin="10"
+                            Width="168"
+                            Focusable="True"
+                            FocusVisualStyle="{x:Null}"
+                            KeyDown="Window_KeyDown"
+                            RenderTransformOrigin="0.5,0.5">
+                        <Border.Resources>
+                            <Style x:Key="OrderCloseButtonStyle" TargetType="Button">
+                                <Setter Property="Width" Value="22" />
+                                <Setter Property="Height" Value="22" />
+                                <Setter Property="Padding" Value="0" />
+                                <Setter Property="Background" Value="Transparent" />
+                                <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}" />
+                                <Setter Property="BorderThickness" Value="0" />
+                                <Setter Property="Cursor" Value="Hand" />
+                                <Setter Property="Focusable" Value="False" />
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border x:Name="Bd"
+                                                    Background="{TemplateBinding Background}"
+                                                    CornerRadius="6">
+                                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                            </Border>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="Bd" Property="Background" Value="{StaticResource HoverBrush}" />
+                                                    <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}" />
+                                                </Trigger>
+                                                <Trigger Property="IsPressed" Value="True">
+                                                    <Setter TargetName="Bd" Property="Background" Value="{StaticResource PressedBrush}" />
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+
+                            <Style x:Key="OrderRowBorderStyle" TargetType="Border">
+                                <Setter Property="Background" Value="#0EFFFFFF" />
+                                <Setter Property="BorderBrush" Value="#1AFFFFFF" />
+                                <Setter Property="BorderThickness" Value="0.7" />
+                                <Setter Property="CornerRadius" Value="9" />
+                                <Setter Property="Margin" Value="0,2" />
+                                <Setter Property="Padding" Value="10,7,12,7" />
+                                <Setter Property="Cursor" Value="SizeNS" />
+                                <Style.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter Property="Background" Value="#18FFFFFF" />
+                                        <Setter Property="BorderBrush" Value="#28FFFFFF" />
+                                    </Trigger>
+                                    <DataTrigger Binding="{Binding IsDragging}" Value="True">
+                                        <Setter Property="Background" Value="#2BFFFFFF" />
+                                        <Setter Property="BorderBrush" Value="#4EFFFFFF" />
+                                        <Setter Property="Effect">
+                                            <Setter.Value>
+                                                <DropShadowEffect BlurRadius="12"
+                                                                  ShadowDepth="3"
+                                                                  Direction="270"
+                                                                  Color="#000000"
+                                                                  Opacity="0.48" />
+                                            </Setter.Value>
+                                        </Setter>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Resources>
+                        <Border.RenderTransform>
+                            <TransformGroup>
+                                <ScaleTransform x:Name="OrderPopupScale" ScaleX="1" ScaleY="1" />
+                                <TranslateTransform x:Name="OrderPopupTranslate" X="0" Y="0" />
+                            </TransformGroup>
+                        </Border.RenderTransform>
+                        <Border.Effect>
+                            <DropShadowEffect BlurRadius="18"
+                                              ShadowDepth="4"
+                                              Direction="270"
+                                              Color="#000000"
+                                              Opacity="0.50" />
+                        </Border.Effect>
+
+                        <Border BorderBrush="{StaticResource PopupFresnelBorderBrush}"
+                                BorderThickness="1.05"
+                                CornerRadius="14.1">
+                            <Grid>
+                                <Border CornerRadius="13.2"
+                                        Background="{StaticResource PopupAmbientSheenBrush}"
+                                        IsHitTestVisible="False" />
+
+                                <StackPanel Margin="12,10,12,9">
+                                    <Grid Margin="2,0,0,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0"
+                                                   Text="自定义排序"
+                                                   FontSize="11.6"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{StaticResource TextPrimaryBrush}"
+                                                   VerticalAlignment="Center" />
+                                        <Button x:Name="OrderCloseButton"
+                                                Grid.Column="1"
+                                                Style="{StaticResource OrderCloseButtonStyle}"
+                                                automation:AutomationProperties.Name="关闭"
+                                                Click="OrderCloseButton_Click">
+                                            <Path Width="7.5" Height="7.5"
+                                                  Stretch="Uniform"
+                                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                  StrokeThickness="1.5"
+                                                  StrokeStartLineCap="Round"
+                                                  StrokeEndLineCap="Round"
+                                                  Data="M 1,1 L 7,7 M 7,1 L 1,7" />
+                                        </Button>
+                                    </Grid>
+
+                                    <Grid x:Name="OrderListHost"
+                                          Background="Transparent"
+                                          PreviewMouseLeftButtonDown="OrderListHost_PreviewMouseLeftButtonDown"
+                                          PreviewMouseMove="OrderListHost_PreviewMouseMove"
+                                          PreviewMouseLeftButtonUp="OrderListHost_PreviewMouseLeftButtonUp"
+                                          LostMouseCapture="OrderListHost_LostMouseCapture">
+                                        <ItemsControl x:Name="OrderItemsControl"
+                                                      ItemsSource="{Binding OrderItems}"
+                                                      Focusable="False">
+                                            <ItemsControl.ItemContainerStyle>
+                                                <Style TargetType="ContentPresenter">
+                                                    <Setter Property="Panel.ZIndex" Value="0" />
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsDragging}" Value="True">
+                                                            <Setter Property="Panel.ZIndex" Value="10" />
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </ItemsControl.ItemContainerStyle>
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Border Style="{StaticResource OrderRowBorderStyle}"
+                                                            RenderTransformOrigin="0.5,0.5"
+                                                            Tag="{Binding}">
+                                                        <Grid>
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="*" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <UniformGrid Grid.Column="0"
+                                                                         Columns="2"
+                                                                         Rows="3"
+                                                                         Width="7"
+                                                                         Height="11"
+                                                                         Opacity="0.72"
+                                                                         VerticalAlignment="Center"
+                                                                         IsHitTestVisible="False">
+                                                                <Ellipse Width="1.9" Height="1.9" Fill="{StaticResource TextMutedBrush}" />
+                                                                <Ellipse Width="1.9" Height="1.9" Fill="{StaticResource TextMutedBrush}" />
+                                                                <Ellipse Width="1.9" Height="1.9" Fill="{StaticResource TextMutedBrush}" />
+                                                                <Ellipse Width="1.9" Height="1.9" Fill="{StaticResource TextMutedBrush}" />
+                                                                <Ellipse Width="1.9" Height="1.9" Fill="{StaticResource TextMutedBrush}" />
+                                                                <Ellipse Width="1.9" Height="1.9" Fill="{StaticResource TextMutedBrush}" />
+                                                            </UniformGrid>
+                                                            <TextBlock Grid.Column="1"
+                                                                       Text="{Binding DisplayName}"
+                                                                       FontSize="11.5"
+                                                                       Foreground="{StaticResource TextPrimaryBrush}"
+                                                                       Opacity="{Binding LabelOpacity}"
+                                                                       Margin="9,0,0,0"
+                                                                       TextTrimming="CharacterEllipsis"
+                                                                       TextWrapping="NoWrap"
+                                                                       VerticalAlignment="Center" />
+                                                        </Grid>
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </Grid>
                                 </StackPanel>
                             </Grid>
                         </Border>

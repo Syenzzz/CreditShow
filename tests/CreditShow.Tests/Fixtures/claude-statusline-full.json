@@ -1,0 +1,22 @@
+{
+  "session_id": "secret-session-xyz-999",
+  "transcript_path": "C:\\Users\\alice\\private\\transcript.jsonl",
+  "cwd": "C:\\Users\\alice\\secret-project",
+  "workspace": {
+    "current_dir": "C:\\Users\\alice\\secret-project"
+  },
+  "model": {
+    "id": "claude-sonnet-demo",
+    "display_name": "Sonnet"
+  },
+  "rate_limits": {
+    "five_hour": {
+      "used_percentage": 28.0,
+      "resets_at": 1796886000
+    },
+    "seven_day": {
+      "used_percentage": 65.0,
+      "resets_at": 1797400000
+    }
+  }
+}

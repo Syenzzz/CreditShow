@@ -1,0 +1,9 @@
+{
+  "accountId": "acct-demo-001",
+  "rateLimits": {
+    "limitId": "codex",
+    "primary": { "usedPercent": 61, "windowDurationMins": 10080, "resetsAt": 1797400000 },
+    "secondary": null,
+    "planType": "plus"
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "status": "SUCCESS",
+  "command": {
+    "name": "usage",
+    "data": {
+      "models": [
+        {
+          "name": "Model Alpha",
+          "pool_id": "pool-a",
+          "group_name": "Shared Alpha / Beta",
+          "buckets": [
+            {
+              "window": "5h",
+              "remaining_percent": 28,
+              "reset_time": "2026-12-10T15:00:00Z"
+            },
+            {
+              "window": "24h",
+              "remaining_count": 14,
+              "limit": 50,
+              "unit": "requests",
+              "reset_time": "2026-12-11T00:00:00Z"
+            }
+          ]
+        },
+        {
+          "name": "Model Beta",
+          "pool_id": "pool-a",
+          "group_name": "Shared Alpha / Beta",
+          "buckets": [
+            {
+              "window": "5h",
+              "remaining_percent": 28,
+              "reset_time": "2026-12-10T15:00:00Z"
+            },
+            {
+              "window": "24h",
+              "remaining_count": 14,
+              "limit": 50,
+              "unit": "requests",
+              "reset_time": "2026-12-11T00:00:00Z"
+            }
+          ]
+        },
+        {
+          "name": "Model CountOnly",
+          "buckets": [
+            {
+              "window": "7d",
+              "remaining_count": 7
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

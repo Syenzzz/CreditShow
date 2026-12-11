@@ -1,0 +1,1299 @@
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Win32;
+using CreditShow;
+using CreditShow.Controls;
+using CreditShow.Core;
+using CreditShow.Core.Providers;
+using CreditShow.ViewModels;
+
+var baseNow = new DateTimeOffset(2026, 12, 10, 4, 0, 0, TimeSpan.Zero); // 12:00 UTC+8
+var cst = TimeZoneInfo.CreateCustomTimeZone("CST", TimeSpan.FromHours(8), "CST", "CST");
+var fixtureDir = Path.Combine(AppContext.BaseDirectory, "Fixtures");
+string ReadFixture(string name) => File.ReadAllText(Path.Combine(fixtureDir, name), Encoding.UTF8);
+
+var passed = 0;
+var failed = 0;
+
+async Task RunTest(string name, Func<Task> body)
+{
+    try
+    {
+        await body();
+        passed++;
+        Console.WriteLine($"[PASS] {name}");
+    }
+    catch (Exception ex)
+    {
+        failed++;
+        Console.WriteLine($"[FAIL] {name}: {ex.Message}");
+    }
+}
+
+void Assert(bool condition, string message)
+{
+    if (!condition)
+    {
+        throw new InvalidOperationException(message);
+    }
+}
+
+void AssertEqual<T>(T expected, T actual, string label)
+{
+    if (!EqualityComparer<T>.Default.Equals(expected, actual))
+    {
+        throw new InvalidOperationException($"{label}: expected '{expected}', got '{actual}'");
+    }
+}
+
+await RunTest("Codex prefers rateLimitsByLimitId.codex and converts used 28% -> remaining 72%", () =>
+{
+    var snap = CodexProvider.ParseRateLimitsJson(ReadFixture("codex-used-28.json"), capturedAtUtc: baseNow);
+    AssertEqual(ProviderState.Ok, snap.State, "state");
+    Assert(snap.IsAccountConfirmed, "account confirmed");
+    Assert(!string.IsNullOrEmpty(snap.AccountKey) && !snap.AccountKey!.Contains("acct-demo-001"), "account key hashed");
+    var group = snap.Groups.Single();
+    var w5 = group.Windows.Single(w => w.WindowKind == QuotaWindowKind.FiveHour);
+    var w7 = group.Windows.Single(w => w.WindowKind == QuotaWindowKind.SevenDay);
+    AssertEqual("72%", QuotaMath.FormatCell(w5, snap.CapturedAtUtc, baseNow).Text, "5h text");
+    AssertEqual("48%", QuotaMath.FormatCell(w7, snap.CapturedAtUtc, baseNow).Text, "7d text");
+    AssertEqual("plus", snap.PlanLabel, "plan");
+    return Task.CompletedTask;
+});
+
+await RunTest("Codex weekly-only legacy payload leaves 5h missing ('—') and maps 7d", () =>
+{
+    var snap = CodexProvider.ParseRateLimitsJson(ReadFixture("codex-weekly-only.json"), capturedAtUtc: baseNow);
+    var group = snap.Groups.Single();
+    var w5 = group.Windows.SingleOrDefault(w => w.WindowKind == QuotaWindowKind.FiveHour);
+    var w7 = group.Windows.SingleOrDefault(w => w.WindowKind == QuotaWindowKind.SevenDay);
+    Assert(w5 is null, "5h must stay null, never populated from weekly primary");
+    AssertEqual("—", QuotaMath.FormatCell(w5, snap.CapturedAtUtc, baseNow).Text, "5h text");
+    AssertEqual("39%", QuotaMath.FormatCell(w7, snap.CapturedAtUtc, baseNow).Text, "7d text");
+    return Task.CompletedTask;
+});
+
+await RunTest("Codex swapped windows classify strictly by windowDurationMins", () =>
+{
+    var snap = CodexProvider.ParseRateLimitsJson(ReadFixture("codex-swapped-windows.json"), capturedAtUtc: baseNow);
+    var group = snap.Groups.Single();
+    var w5 = group.Windows.Single(w => w.WindowKind == QuotaWindowKind.FiveHour);
+    var w7 = group.Windows.Single(w => w.WindowKind == QuotaWindowKind.SevenDay);
+    AssertEqual("85%", QuotaMath.FormatCell(w5, snap.CapturedAtUtc, baseNow).Text, "5h text");
+    AssertEqual("30%", QuotaMath.FormatCell(w7, snap.CapturedAtUtc, baseNow).Text, "7d text");
+    return Task.CompletedTask;
+});
+
+await RunTest("Codex exhausted 100% displays '0%' while 0.4% remaining displays '<1%'", () =>
+{
+    var snap = CodexProvider.ParseRateLimitsJson(ReadFixture("codex-zero-exhausted.json"), capturedAtUtc: baseNow);
+    var group = snap.Groups.Single();
+    var c5 = QuotaMath.FormatCell(group.Windows.Single(w => w.WindowKind == QuotaWindowKind.FiveHour), snap.CapturedAtUtc, baseNow);
+    var c7 = QuotaMath.FormatCell(group.Windows.Single(w => w.WindowKind == QuotaWindowKind.SevenDay), snap.CapturedAtUtc, baseNow);
+    AssertEqual("0%", c5.Text, "exhausted text");
+    Assert(c5.IsExhausted, "exhausted flag");
+    AssertEqual("<1%", c7.Text, "sub-1% remaining must not round to 0%");
+    Assert(!c7.IsExhausted, "sub-1% not exhausted");
+    return Task.CompletedTask;
+});
+
+await RunTest("Codex missing duration stays Custom and sign-out / apiKey map accurately", () =>
+{
+    var customJson = """{"rateLimits":{"primary":{"usedPercent":40,"windowDurationMins":null},"secondary":{"usedPercent":25,"windowDurationMins":1440}}}""";
+    var customSnap = CodexProvider.ParseRateLimitsJson(customJson, capturedAtUtc: baseNow);
+    Assert(customSnap.Groups.Single().Windows.All(w => w.WindowKind == QuotaWindowKind.Custom), "both must be custom");
+    AssertEqual("未标明周期剩余", QuotaMath.GetWindowTitle(customSnap.Groups.Single().Windows[0]), "null label");
+    AssertEqual("1 天剩余", QuotaMath.GetWindowTitle(customSnap.Groups.Single().Windows[1]), "1440m label");
+
+    var signedOut = CodexProvider.ParseExchange(new CodexRpcExchangeResult("""{"account":null,"requiresOpenaiAuth":true}""", null, null, null), baseNow);
+    AssertEqual(ProviderState.NotSignedIn, signedOut.State, "signed out");
+
+    var apiKey = CodexProvider.ParseExchange(new CodexRpcExchangeResult("""{"account":{"type":"apiKey"},"requiresOpenaiAuth":false}""", null, null, "not supported"), baseNow);
+    AssertEqual(ProviderState.Unavailable, apiKey.State, "api key");
+    return Task.CompletedTask;
+});
+
+await RunTest("Antigravity parses command.data.groups, deduplicates shared buckets, filters 1970 reset placeholder", () =>
+{
+    var snap = AntigravityProvider.ParseUsageJson(ReadFixture("agy-shared-groups.json"), baseNow);
+    AssertEqual(ProviderState.Ok, snap.State, "state");
+    Assert(!snap.IsAccountConfirmed, "no account field => unconfirmed");
+    AssertEqual(2, snap.Groups.Count, "group count");
+
+    var gemini = snap.Groups[0];
+    AssertEqual("Gemini Models", gemini.Name, "gemini name");
+    AssertEqual(2, gemini.Windows.Count, "duplicate gemini-5h removed");
+    AssertEqual("85%", QuotaMath.FormatCell(gemini.Windows.Single(w => w.WindowKind == QuotaWindowKind.FiveHour), snap.CapturedAtUtc, baseNow).Text, "gemini 5h");
+    AssertEqual("96%", QuotaMath.FormatCell(gemini.Windows.Single(w => w.WindowKind == QuotaWindowKind.SevenDay), snap.CapturedAtUtc, baseNow).Text, "gemini 7d");
+
+    var thirdParty = snap.Groups[1];
+    var tp5 = thirdParty.Windows.Single(w => w.WindowKind == QuotaWindowKind.FiveHour);
+    var tp7 = thirdParty.Windows.Single(w => w.WindowKind == QuotaWindowKind.SevenDay);
+    Assert(tp5.ResetsAtUtc is null, "1970 epoch placeholder must normalize to null");
+    AssertEqual("100%", QuotaMath.FormatCell(tp5, snap.CapturedAtUtc, baseNow).Text, "3p 5h must not become 待更新");
+    AssertEqual("0%", QuotaMath.FormatCell(tp7, snap.CapturedAtUtc, baseNow).Text, "3p 7d zero remaining");
+    return Task.CompletedTask;
+});
+
+await RunTest("Antigravity keeps raw remaining 28% as 28%, merges shared pool models, formats counts", () =>
+{
+    var snap = AntigravityProvider.ParseUsageJson(ReadFixture("agy-count-and-remaining.json"), baseNow);
+    AssertEqual(2, snap.Groups.Count, "shared pool-a merged into single row");
+    var shared = snap.Groups[0];
+    AssertEqual("Shared Alpha / Beta", shared.Name, "merged group name");
+    var w5 = shared.Windows.Single(w => w.WindowKind == QuotaWindowKind.FiveHour);
+    var w24 = shared.Windows.Single(w => w.WindowKind == QuotaWindowKind.Custom);
+    AssertEqual("28%", QuotaMath.FormatCell(w5, snap.CapturedAtUtc, baseNow).Text, "raw remaining 28% preserved");
+    var c24 = QuotaMath.FormatCell(w24, snap.CapturedAtUtc, baseNow);
+    AssertEqual("剩 14 次", c24.Text, "count formatting");
+    Assert(c24.ProgressFraction is > 0.27 and < 0.29, "count progress ratio");
+    AssertEqual("1 天剩余", QuotaMath.GetWindowTitle(w24), "custom 24h title");
+
+    var countOnly = QuotaMath.FormatCell(snap.Groups[1].Windows.Single(), snap.CapturedAtUtc, baseNow);
+    AssertEqual("剩 7 次", countOnly.Text, "count only text");
+    Assert(countOnly.ProgressFraction is null, "count only has no misleading bar");
+
+    var notSignedIn = AntigravityProvider.ParseProcessResult(new ProcessRunResult(1, "", "Error: Please sign in to view account usage."), baseNow);
+    AssertEqual(ProviderState.NotSignedIn, notSignedIn.State, "agy sign-in detection");
+    return Task.CompletedTask;
+});
+
+await RunTest("Claude statusLine strips private fields, preserves timestamp across refreshes, marks passed reset as 待更新", () =>
+{
+    var tmp = CreateTempDir();
+    try
+    {
+        var paths = new CreditShowPaths(
+            Path.Combine(tmp, "data"),
+            Path.Combine(tmp, "settings.json"),
+            Path.Combine(tmp, ".claude.json"));
+        File.WriteAllText(paths.ClaudeUserStatePath, """{"oauthAccount":{"accountUuid":"u-1","organizationUuid":"o-1","subscriptionType":"pro"}}""");
+        File.WriteAllText(paths.ClaudeSettingsPath, """{"statusLine":{"type":"command","command":"CreditShow.StatusLineBridge.exe"}}""");
+
+        var captureTime = new DateTimeOffset(2026, 12, 10, 6, 32, 0, TimeSpan.Zero); // 14:32 UTC+8
+        var fullBytes = Encoding.UTF8.GetBytes(ReadFixture("claude-statusline-full.json"));
+        ClaudeStatusLineBridge.CaptureFromStdinBytes(fullBytes, paths, captureTime, "logon-1");
+
+        var rawSaved = File.ReadAllText(paths.ClaudeBridgeSnapshotPath, Encoding.UTF8);
+        Assert(!rawSaved.Contains("secret-session"), "session_id leaked");
+        Assert(!rawSaved.Contains("secret-project"), "cwd leaked");
+        Assert(!rawSaved.Contains("transcript.jsonl"), "transcript_path leaked");
+
+        // Follow-up statusLine event without rate_limits keeps prior windows and original capture time.
+        var emptyBytes = Encoding.UTF8.GetBytes(ReadFixture("claude-statusline-no-limits.json"));
+        ClaudeStatusLineBridge.CaptureFromStdinBytes(emptyBytes, paths, captureTime.AddMinutes(5), "logon-1");
+
+        var provider = new ClaudeProvider(paths, () => "logon-1", () => cst);
+        var refreshAt = captureTime.AddMinutes(30); // 15:02 UTC+8, before 5h reset (1796886000 = 2026-12-10T07:00:00Z = 15:00? check)
+        var reset5h = DateTimeOffset.FromUnixTimeSeconds(1796886000);
+        var beforeReset = provider.ReadSnapshot(reset5h.AddMinutes(-10));
+        AssertEqual(captureTime, beforeReset.CapturedAtUtc, "manual refresh must keep original capture timestamp");
+        AssertEqual("上次 14:32", beforeReset.StatusBadge, "badge traces real capture time");
+        AssertEqual("72%", QuotaMath.FormatCell(beforeReset.Groups[0].Windows.Single(w => w.WindowKind == QuotaWindowKind.FiveHour), beforeReset.CapturedAtUtc, reset5h.AddMinutes(-10)).Text, "claude 5h");
+        AssertEqual("35%", QuotaMath.FormatCell(beforeReset.Groups[0].Windows.Single(w => w.WindowKind == QuotaWindowKind.SevenDay), beforeReset.CapturedAtUtc, reset5h.AddMinutes(-10)).Text, "claude 7d");
+
+        // After 5h reset, 5h shows 待更新 while 7d stays 35%.
+        var afterReset = provider.ReadSnapshot(reset5h.AddMinutes(5));
+        Assert(afterReset.IsStale, "stale after reset");
+        AssertEqual("待更新", QuotaMath.FormatCell(afterReset.Groups[0].Windows.Single(w => w.WindowKind == QuotaWindowKind.FiveHour), afterReset.CapturedAtUtc, reset5h.AddMinutes(5)).Text, "5h after reset");
+        AssertEqual("35%", QuotaMath.FormatCell(afterReset.Groups[0].Windows.Single(w => w.WindowKind == QuotaWindowKind.SevenDay), afterReset.CapturedAtUtc, reset5h.AddMinutes(5)).Text, "7d still valid");
+
+        // Signing out / switching Claude account clears old snapshot.
+        File.WriteAllText(paths.ClaudeUserStatePath, """{}""");
+        var signedOut = provider.ReadSnapshot(reset5h.AddMinutes(6));
+        AssertEqual(ProviderState.NotSignedIn, signedOut.State, "cleared on sign-out");
+        Assert(!signedOut.HasQuotaData, "no stale windows on sign-out");
+    }
+    finally
+    {
+        Directory.Delete(tmp, recursive: true);
+    }
+    return Task.CompletedTask;
+});
+
+await RunTest("Claude bridge install, stdin/stdout/stderr/exitCode passthrough, and lossless uninstall", async () =>
+{
+    var tmp = CreateTempDir();
+    try
+    {
+        var dataDir = Path.Combine(tmp, "data");
+        var settingsPath = Path.Combine(tmp, "settings.json");
+        var userStatePath = Path.Combine(tmp, ".claude.json");
+        var originalScript = Path.Combine(tmp, "orig_status.cmd");
+        var capturedStdinPath = Path.Combine(tmp, "orig_stdin.txt");
+        File.WriteAllText(
+            originalScript,
+            $"@echo off\r\nmore > \"{capturedStdinPath}\"\r\necho ORIG-STATUS-OK\r\necho ORIG-STDERR-LINE 1>&2\r\nexit /b 7\r\n",
+            Encoding.ASCII);
+
+        var initialSettings = $$"""
+        {
+          "theme": "dark",
+          "env": {
+            "KEEP_ME": "yes"
+          },
+          "statusLine": {
+            "type": "command",
+            "command": "\"{{originalScript.Replace("\\", "\\\\")}}\"",
+            "padding": 2
+          }
+        }
+        """;
+        File.WriteAllText(settingsPath, initialSettings, Encoding.UTF8);
+        File.WriteAllText(userStatePath, """{"oauthAccount":{"accountUuid":"u-bridge"}}""", Encoding.UTF8);
+
+        var paths = new CreditShowPaths(dataDir, settingsPath, userStatePath);
+        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        var configDir = new DirectoryInfo(AppContext.BaseDirectory).Parent?.Name ?? "Debug";
+        var bridgeExe = new[]
+        {
+            Path.Combine(repoRoot, "src", "CreditShow.StatusLineBridge", "bin", configDir, "net10.0", "CreditShow.StatusLineBridge.exe"),
+            Path.Combine(repoRoot, "publish", "win-x64", "CreditShow.StatusLineBridge.exe"),
+            Path.Combine(repoRoot, "src", "CreditShow.StatusLineBridge", "bin", "Debug", "net10.0", "CreditShow.StatusLineBridge.exe")
+        }.FirstOrDefault(File.Exists);
+        Assert(bridgeExe is not null, "bridge exe missing");
+
+        var install1 = ClaudeStatusLineBridge.Install(paths, bridgeExe!);
+        Assert(install1.Success, install1.Message);
+        // Second install must NOT overwrite the backup of the user's original statusLine.
+        var install2 = ClaudeStatusLineBridge.Install(paths, bridgeExe!);
+        Assert(install2.Success, install2.Message);
+
+        var installedJson = JsonNode.Parse(File.ReadAllText(settingsPath))!.AsObject();
+        AssertEqual("dark", installedJson["theme"]!.GetValue<string>(), "theme preserved");
+        AssertEqual("yes", installedJson["env"]!["KEEP_ME"]!.GetValue<string>(), "env preserved");
+        AssertEqual(2, installedJson["statusLine"]!["padding"]!.GetValue<int>(), "padding preserved");
+        Assert(ClaudeStatusLineBridge.IsBridgeCommand(installedJson["statusLine"]!["command"]!.GetValue<string>()), "bridge command configured");
+
+        // Invoke the real bridge executable with statusLine JSON containing rate_limits.
+        var psi = new ProcessStartInfo
+        {
+            FileName = bridgeExe,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        psi.Environment["CREDITSHOW_DATA_DIR"] = dataDir;
+        psi.Environment["CREDITSHOW_CLAUDE_SETTINGS"] = settingsPath;
+        psi.Environment["CREDITSHOW_CLAUDE_USER_STATE"] = userStatePath;
+
+        using var proc = Process.Start(psi)!;
+        var payload = ReadFixture("claude-statusline-full.json");
+        await proc.StandardInput.WriteAsync(payload);
+        proc.StandardInput.Close();
+        var stdout = await proc.StandardOutput.ReadToEndAsync();
+        var stderr = await proc.StandardError.ReadToEndAsync();
+        await proc.WaitForExitAsync();
+
+        AssertEqual(7, proc.ExitCode, "original exit code preserved");
+        Assert(stdout.Contains("ORIG-STATUS-OK"), $"stdout passthrough failed: {stdout}");
+        Assert(stderr.Contains("ORIG-STDERR-LINE"), $"stderr passthrough failed: {stderr}");
+        Assert(File.ReadAllText(capturedStdinPath).Contains("used_percentage"), "original script received stdin");
+        Assert(File.Exists(paths.ClaudeBridgeSnapshotPath), "bridge snapshot written");
+
+        var gitBash = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe");
+        if (File.Exists(gitBash))
+        {
+            var bridgeDirWithSpaces = Path.Combine(tmp, "bridge with spaces");
+            Directory.CreateDirectory(bridgeDirWithSpaces);
+            foreach (var fileName in new[] { ClaudeStatusLineBridge.BridgeExecutableName, "CreditShow.StatusLineBridge.dll",
+                "CreditShow.StatusLineBridge.runtimeconfig.json", "CreditShow.StatusLineBridge.deps.json", "CreditShow.Core.dll" })
+            {
+                File.Copy(Path.Combine(Path.GetDirectoryName(bridgeExe!)!, fileName), Path.Combine(bridgeDirWithSpaces, fileName));
+            }
+
+            var original = JsonNode.Parse(initialSettings)!.AsObject();
+            original["statusLine"]!["command"] = "if [ 1 = 1 ]; then grep used_percentage >/dev/null && echo BASH-STATUS-OK; fi";
+            Assert(ClaudeStatusLineBridge.Uninstall(paths).Success, "prepare Git Bash status line");
+            File.WriteAllText(settingsPath, original.ToJsonString());
+            var savedBash = Environment.GetEnvironmentVariable("CLAUDE_CODE_GIT_BASH_PATH");
+            try
+            {
+                Environment.SetEnvironmentVariable("CLAUDE_CODE_GIT_BASH_PATH", gitBash);
+                Assert(ClaudeStatusLineBridge.Install(paths, Path.Combine(bridgeDirWithSpaces, ClaudeStatusLineBridge.BridgeExecutableName)).Success, "install for Git Bash");
+                var invocation = JsonNode.Parse(File.ReadAllText(settingsPath))!["statusLine"]!["command"]!.GetValue<string>();
+                psi.FileName = gitBash;
+                psi.ArgumentList.Add("-c");
+                psi.ArgumentList.Add(invocation);
+                using var bashProc = Process.Start(psi)!;
+                await bashProc.StandardInput.WriteAsync(payload);
+                bashProc.StandardInput.Close();
+                var bashOutput = await bashProc.StandardOutput.ReadToEndAsync();
+                var bashError = await bashProc.StandardError.ReadToEndAsync();
+                await bashProc.WaitForExitAsync();
+                AssertEqual(0, bashProc.ExitCode, $"Git Bash starts the bridge: {bashError}");
+                Assert(bashOutput.Contains("BASH-STATUS-OK"), $"original Bash command and stdin are preserved: {bashOutput}");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("CLAUDE_CODE_GIT_BASH_PATH", savedBash);
+                ClaudeStatusLineBridge.Uninstall(paths);
+                File.WriteAllText(settingsPath, initialSettings);
+                Assert(ClaudeStatusLineBridge.Install(paths, bridgeExe!).Success, "restore batch setup for uninstall assertions");
+            }
+        }
+
+        // Uninstall restores the exact original statusLine.
+        var uninstall = ClaudeStatusLineBridge.Uninstall(paths);
+        Assert(uninstall.Success, uninstall.Message);
+        var restoredJson = JsonNode.Parse(File.ReadAllText(settingsPath))!.AsObject();
+        Assert(restoredJson["statusLine"]!["command"]!.GetValue<string>().Contains("orig_status.cmd"), "original command restored");
+        AssertEqual(2, restoredJson["statusLine"]!["padding"]!.GetValue<int>(), "original padding restored");
+        Assert(!File.Exists(paths.ClaudeStatusLineBackupPath), "backup cleaned after restore");
+
+        // Also test install/uninstall when originally no statusLine existed.
+        File.WriteAllText(settingsPath, """{"theme":"light"}""", Encoding.UTF8);
+        Assert(ClaudeStatusLineBridge.Install(paths, bridgeExe!).Success, "install without prior statusLine");
+        Assert(ClaudeStatusLineBridge.Uninstall(paths).Success, "uninstall without prior statusLine");
+        var noSlJson = JsonNode.Parse(File.ReadAllText(settingsPath))!.AsObject();
+        Assert(!noSlJson.ContainsKey("statusLine"), "statusLine key removed");
+        AssertEqual("light", noSlJson["theme"]!.GetValue<string>(), "theme intact");
+    }
+    finally
+    {
+        Directory.Delete(tmp, recursive: true);
+    }
+});
+
+
+await RunTest("Claude uninstall preserves a status line replaced after installation", () =>
+{
+    var tmp = CreateTempDir();
+    try
+    {
+        var settingsPath = Path.Combine(tmp, "settings.json");
+        var paths = new CreditShowPaths(tmp, settingsPath);
+        var bridgeExe = Path.Combine(tmp, ClaudeStatusLineBridge.BridgeExecutableName);
+        File.WriteAllText(bridgeExe, "");
+        File.WriteAllText(settingsPath, """{"statusLine":{"type":"command","command":"echo original"}}""");
+        Assert(ClaudeStatusLineBridge.Install(paths, bridgeExe).Success, "install succeeds");
+
+        const string userEdit = """{"statusLine":{"type":"command","command":"echo user edit CreditShow.StatusLineBridge.exe","padding":3}}""";
+        File.WriteAllText(settingsPath, userEdit);
+        Assert(ClaudeStatusLineBridge.Uninstall(paths).Success, "uninstall succeeds");
+        AssertEqual(userEdit, File.ReadAllText(settingsPath), "latest user status line is preserved byte for byte");
+    }
+    finally
+    {
+        Directory.Delete(tmp, recursive: true);
+    }
+
+    return Task.CompletedTask;
+});
+
+await RunTest("RefreshCoordinator coalesces concurrent refreshes, isolates failures, handles stale/rate-limit/removed-window/account-switch/unconfirmed cache", async () =>
+{
+    var tmp = CreateTempDir();
+    try
+    {
+        var cachePath = Path.Combine(tmp, "snapshots.json");
+        var now = new DateTimeOffset(2026, 12, 10, 6, 32, 0, TimeSpan.Zero); // 14:32 CST
+        var codexCalls = 0;
+        Func<DateTimeOffset, CancellationToken, Task<ProviderSnapshot>> codexHandler = async (t, _) =>
+        {
+            Interlocked.Increment(ref codexCalls);
+            await Task.Delay(80);
+            return CodexProvider.ParseRateLimitsJson(ReadFixture("codex-used-28.json"), capturedAtUtc: t);
+        };
+        Func<DateTimeOffset, CancellationToken, Task<ProviderSnapshot>> agyHandler = (t, _) =>
+            Task.FromResult(AntigravityProvider.ParseUsageJson(ReadFixture("agy-shared-groups.json"), t));
+
+        var coordinator = new RefreshCoordinator(
+            [new StubProvider(ServiceId.Codex, (t, ct) => codexHandler(t, ct)), new StubProvider(ServiceId.Antigravity, (t, ct) => agyHandler(t, ct))],
+            cachePath,
+            clock: () => now,
+            timeZoneProvider: () => cst);
+
+        // Concurrent refresh coalescing.
+        await Task.WhenAll(coordinator.RefreshAllAsync(), coordinator.RefreshAllAsync());
+        AssertEqual(1, codexCalls, "concurrent refresh coalesced");
+
+        // Unconfirmed Antigravity snapshot must NOT reload across restart; confirmed Codex snapshot DOES reload as stale.
+        var reloaded = new RefreshCoordinator(
+            [new StubProvider(ServiceId.Codex, (t, ct) => codexHandler(t, ct)), new StubProvider(ServiceId.Antigravity, (t, ct) => agyHandler(t, ct))],
+            cachePath,
+            clock: () => now.AddMinutes(10),
+            timeZoneProvider: () => cst,
+            loadCache: true);
+        Assert(reloaded.GetSnapshot(ServiceId.Codex)!.HasQuotaData && reloaded.GetSnapshot(ServiceId.Codex)!.IsStale, "confirmed Codex cache reloaded as stale");
+        Assert(!reloaded.GetSnapshot(ServiceId.Antigravity)!.HasQuotaData, "unconfirmed Antigravity cache must NOT be reused");
+
+        // Transient failure (offline) preserves Codex snapshot with original 14:32 badge while Antigravity keeps updating.
+        now = now.AddMinutes(12);
+        codexHandler = (t, _) => throw new InvalidOperationException("offline");
+        await coordinator.RefreshAllAsync();
+        var staleCodex = coordinator.GetSnapshot(ServiceId.Codex)!;
+        AssertEqual(ProviderState.Stale, staleCodex.State, "codex stale on exception");
+        AssertEqual("上次 14:32", staleCodex.StatusBadge, "original timestamp preserved");
+        Assert(staleCodex.HasQuotaData, "old windows retained on transient failure");
+        AssertEqual(ProviderState.Ok, coordinator.GetSnapshot(ServiceId.Antigravity)!.State, "other provider unaffected");
+
+        // Rate limit backoff honors RetryAfterUtc without duplicate suffix.
+        codexCalls = 0;
+        codexHandler = (t, _) =>
+        {
+            Interlocked.Increment(ref codexCalls);
+            return Task.FromResult(new ProviderSnapshot
+            {
+                Service = ServiceId.Codex,
+                DisplayName = "Codex",
+                SourceLabel = "codex app-server",
+                State = ProviderState.RateLimited,
+                StatusBadge = "已限流",
+                DetailMessage = "HTTP 429",
+                RetryAfterUtc = t.AddMinutes(5),
+                LastAttemptAtUtc = t
+            });
+        };
+        await coordinator.RefreshAsync(ServiceId.Codex);
+        now = now.AddMinutes(1);
+        await coordinator.RefreshAsync(ServiceId.Codex);
+        await coordinator.RefreshAsync(ServiceId.Codex);
+        AssertEqual(1, codexCalls, "provider call skipped during RetryAfter window");
+        Assert(coordinator.GetSnapshot(ServiceId.Codex)!.DetailMessage!.Split("后重试").Length == 2, "no duplicate retry text");
+
+        // Missing window in fresh response removes old 5h window.
+        now = now.AddMinutes(6);
+        codexHandler = (t, _) => Task.FromResult(CodexProvider.ParseRateLimitsJson(ReadFixture("codex-weekly-only.json"), capturedAtUtc: t));
+        await coordinator.RefreshAsync(ServiceId.Codex);
+        Assert(coordinator.GetSnapshot(ServiceId.Codex)!.Groups[0].Windows.All(w => w.WindowKind != QuotaWindowKind.FiveHour), "removed 5h window dropped");
+
+        // Account change clears old account snapshot even if new account fails immediately.
+        var otherAccountJson = """{"accountId":"acct-demo-002","rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":10,"windowDurationMins":300}}}}""";
+        codexHandler = (t, _) => Task.FromResult(CodexProvider.ParseExchange(new CodexRpcExchangeResult("""{"account":{"type":"chatgpt","email":"other@example.com","planType":"plus"}}""", null, null, "502"), t));
+        await coordinator.RefreshAsync(ServiceId.Codex);
+        Assert(!coordinator.GetSnapshot(ServiceId.Codex)!.HasQuotaData, "old account data cleared on account change");
+
+        // Load account 2 then sign out -> cleared immediately.
+        codexHandler = (t, _) => Task.FromResult(CodexProvider.ParseRateLimitsJson(otherAccountJson, capturedAtUtc: t));
+        await coordinator.RefreshAsync(ServiceId.Codex);
+        Assert(coordinator.GetSnapshot(ServiceId.Codex)!.HasQuotaData, "account 2 loaded");
+        codexHandler = (t, _) => Task.FromResult(new ProviderSnapshot
+        {
+            Service = ServiceId.Codex,
+            DisplayName = "Codex",
+            State = ProviderState.NotSignedIn,
+            StatusBadge = "未登录",
+            LastAttemptAtUtc = t
+        });
+        await coordinator.RefreshAsync(ServiceId.Codex);
+        Assert(!coordinator.GetSnapshot(ServiceId.Codex)!.HasQuotaData, "cleared on sign-out");
+    }
+    finally
+    {
+        Directory.Delete(tmp, recursive: true);
+    }
+});
+
+await RunTest("WindowPlacementHelper snaps to screen edges with edge gap, supports free float, and clamps off-screen", () =>
+{
+    var primary = new RectBounds(0, 0, 1920, 1032);
+    var w = WindowPlacementHelper.DockWindowWidth;
+    var inset = WindowPlacementHelper.EdgeGap - WindowPlacementHelper.ShadowMargin;
+
+    var (dl, dt, de) = WindowPlacementHelper.ResolvePlacement(null, null, w, 148, snapToEdge: true, DockEdge.Right, [primary], primary);
+    AssertEqual(DockEdge.Right, de, "default edge");
+    AssertEqual(primary.Right - inset, dl + w, "visual right aligned with gap");
+    Assert(dt >= primary.Top + inset && dt + 148 <= primary.Bottom - inset, "default top inside work area");
+
+    var (ll, _, le) = WindowPlacementHelper.SnapAfterDrag(28, 300, w, 148, snapToEdge: true, [primary], primary);
+    AssertEqual(DockEdge.Left, le, "snap left");
+    AssertEqual(primary.Left + inset, ll, "visual left aligned with gap");
+
+    var (rl, _, re) = WindowPlacementHelper.SnapAfterDrag(1920 - w - 30, 300, w, 148, snapToEdge: true, [primary], primary);
+    AssertEqual(DockEdge.Right, re, "snap right");
+    AssertEqual(primary.Right - w - inset, rl, "visual right aligned with gap");
+
+    var (_, tt, te) = WindowPlacementHelper.SnapAfterDrag(800, 20, w, 148, snapToEdge: true, [primary], primary);
+    AssertEqual(DockEdge.Top, te, "snap top");
+    AssertEqual(primary.Top + inset, tt, "visual top aligned with gap");
+
+    var (_, bt, be) = WindowPlacementHelper.SnapAfterDrag(800, 1032 - 148 - 20, w, 148, snapToEdge: true, [primary], primary);
+    AssertEqual(DockEdge.Bottom, be, "snap bottom");
+    AssertEqual(primary.Bottom - 148 - inset, bt, "visual bottom aligned with gap");
+
+    var (fl, ft, fe) = WindowPlacementHelper.SnapAfterDrag(700, 400, w, 144, snapToEdge: true, [primary], primary);
+    AssertEqual(DockEdge.Left, fe, "mid-left always snaps flush to left edge");
+    AssertEqual(primary.Left + inset, fl, "mid-left flush");
+    AssertEqual(400, ft, "vertical position preserved");
+
+    var (fr, _, fre) = WindowPlacementHelper.SnapAfterDrag(1400, 400, w, 144, snapToEdge: true, [primary], primary);
+    AssertEqual(DockEdge.Right, fre, "mid-right always snaps flush to right edge");
+    AssertEqual(primary.Right - w - inset, fr, "mid-right flush");
+
+    var (nl, _, ne) = WindowPlacementHelper.SnapAfterDrag(15, 300, w, 148, snapToEdge: false, [primary], primary);
+    AssertEqual(DockEdge.None, ne, "snap disabled stays none");
+    AssertEqual(15, nl, "snap disabled keeps position");
+
+    var (cl, ct, _) = WindowPlacementHelper.ResolvePlacement(4200, -300, w, 148, snapToEdge: true, DockEdge.None, [primary], primary);
+    Assert(cl >= inset && cl + w <= 1920 - inset, $"off-screen left clamped: {cl}");
+    Assert(ct >= inset && ct + 148 <= 1032 - inset, $"off-screen top clamped: {ct}");
+
+    // Top/bottom oriented snapping flips horizontal size and anchors flush.
+    var (topL, topT, topE, topH) = WindowPlacementHelper.SnapAfterDragOriented(960, 46, w, 158, 158, w, snapToEdge: true, currentlyHorizontal: false, [primary], primary);
+    AssertEqual(DockEdge.Top, topE, "oriented top edge");
+    Assert(topH, "top edge switches horizontal");
+    AssertEqual(primary.Top + inset, topT, "top flush aligned");
+    Assert(Math.Abs((topL + 79) - 960) < 0.5, "top horizontal center kept");
+
+    var (_, botT, botE, botH) = WindowPlacementHelper.SnapAfterDragOriented(960, 1032 - 44, w, 158, 158, w, snapToEdge: true, currentlyHorizontal: false, [primary], primary);
+    AssertEqual(DockEdge.Bottom, botE, "oriented bottom edge");
+    Assert(botH, "bottom edge switches horizontal");
+    AssertEqual(primary.Bottom - w - inset, botT, "bottom flush aligned");
+
+    var (sideL, _, sideE, sideH) = WindowPlacementHelper.SnapAfterDragOriented(220, 500, w, 158, 158, w, snapToEdge: true, currentlyHorizontal: true, [primary], primary);
+    AssertEqual(DockEdge.Left, sideE, "oriented left edge");
+    Assert(!sideH, "left edge returns vertical");
+    AssertEqual(primary.Left + inset, sideL, "left flush aligned");
+
+    var (freeTopE, freeTopH) = WindowPlacementHelper.SnapAfterDragOriented(960, 40, w, 158, 158, w, snapToEdge: false, currentlyHorizontal: false, [primary], primary) switch
+    {
+        var r => (r.Edge, r.IsHorizontal)
+    };
+    AssertEqual(DockEdge.None, freeTopE, "free float near top stays unsnapped");
+    Assert(freeTopH, "free float near top still flips horizontal");
+
+    // Preview edge hysteresis prevents jitter right outside VerticalEdgeSnapThreshold.
+    var (prevEnter, _) = WindowPlacementHelper.DetectPreviewEdge(960, 60, WindowPlacementHelper.DockCardWidth, DockEdge.None, [primary], primary);
+    AssertEqual(DockEdge.Top, prevEnter, "preview enters top");
+    var (prevHold, _) = WindowPlacementHelper.DetectPreviewEdge(960, WindowPlacementHelper.DockCardWidth / 2.0 + WindowPlacementHelper.VerticalEdgeSnapThreshold + 8, WindowPlacementHelper.DockCardWidth, DockEdge.Top, [primary], primary);
+    AssertEqual(DockEdge.Top, prevHold, "preview holds top inside hysteresis band");
+    return Task.CompletedTask;
+});
+
+await RunTest("AppSettings defaults to Codex and Antigravity, keeps at least one, and RefreshServicesAsync skips hidden providers", async () =>
+{
+    var settings = new AppSettings();
+    Assert(settings.GetNormalizedVisibleServices().SequenceEqual([ServiceId.Codex, ServiceId.Antigravity]), "default Codex + Antigravity");
+
+    settings = settings.WithServiceVisibility(ServiceId.Antigravity, false);
+    Assert(settings.GetNormalizedVisibleServices().SequenceEqual([ServiceId.Codex]), "only codex left");
+
+    settings = settings.WithServiceVisibility(ServiceId.Codex, false);
+    Assert(settings.GetNormalizedVisibleServices().SequenceEqual([ServiceId.Codex]), "at least one kept");
+
+    settings = settings.WithServiceVisibility(ServiceId.Claude, true);
+    Assert(settings.GetNormalizedVisibleServices().SequenceEqual([ServiceId.Codex, ServiceId.Claude]), "canonical order restored");
+
+    var emptyLoaded = new AppSettings { VisibleServices = [] };
+    AssertEqual(1, emptyLoaded.GetNormalizedVisibleServices().Count, "empty persisted list falls back to 1");
+
+    var called = new List<ServiceId>();
+    var tmp = CreateTempDir();
+    try
+    {
+        var coord = new RefreshCoordinator(
+            [
+                new StubProvider(ServiceId.Codex, (t, _) => { called.Add(ServiceId.Codex); return Task.FromResult(new ProviderSnapshot { Service = ServiceId.Codex, State = ProviderState.Ok, CapturedAtUtc = t }); }),
+                new StubProvider(ServiceId.Claude, (t, _) => { called.Add(ServiceId.Claude); return Task.FromResult(new ProviderSnapshot { Service = ServiceId.Claude, State = ProviderState.Ok, CapturedAtUtc = t }); }),
+                new StubProvider(ServiceId.Antigravity, (t, _) => { called.Add(ServiceId.Antigravity); return Task.FromResult(new ProviderSnapshot { Service = ServiceId.Antigravity, State = ProviderState.Ok, CapturedAtUtc = t }); })
+            ],
+            Path.Combine(tmp, "cache.json"));
+        await coord.RefreshServicesAsync([ServiceId.Codex, ServiceId.Antigravity]);
+        Assert(called.Contains(ServiceId.Codex) && called.Contains(ServiceId.Antigravity) && !called.Contains(ServiceId.Claude), "hidden Claude skipped");
+    }
+    finally
+    {
+        Directory.Delete(tmp, recursive: true);
+    }
+});
+
+await RunTest("Unconfirmed Codex (no ID/email) and Claude (empty oauthAccount) stay unconfirmed and never leak across restart or logon session", async () =>
+{
+    const string noIdRateLimits = """{"rateLimitsByLimitId":{"codex":{"limitId":"codex","primary":{"usedPercent":28,"windowDurationMins":300}}}}""";
+    const string noIdAccount = """{"account":{"type":"chatgpt","email":"   ","planType":"plus"},"requiresOpenaiAuth":false}""";
+    var whitespaceRateLimits = """{"accountId":"   ","rateLimitsByLimitId":{"codex":{"limitId":"codex","primary":{"usedPercent":28,"windowDurationMins":300}}}}""";
+
+    var codexOk = CodexProvider.ParseExchange(new CodexRpcExchangeResult(noIdAccount, null, noIdRateLimits, null), baseNow, "logon-1");
+    Assert(!codexOk.IsAccountConfirmed, "Codex without ID/email must remain unconfirmed");
+    Assert(codexOk.AccountKey is null, "Codex without ID/email must have null AccountKey");
+
+    var codexWhitespace = CodexProvider.ParseExchange(new CodexRpcExchangeResult(noIdAccount, null, whitespaceRateLimits, null), baseNow, "logon-1");
+    Assert(!codexWhitespace.IsAccountConfirmed, "Codex with whitespace ID/email must remain unconfirmed");
+    Assert(codexWhitespace.AccountKey is null, "Codex with whitespace ID/email must have null AccountKey");
+
+    var codexErr = CodexProvider.ParseExchange(new CodexRpcExchangeResult(noIdAccount, null, null, "HTTP 502"), baseNow, "logon-1");
+    Assert(!codexErr.IsAccountConfirmed, "Codex error status without ID/email must remain unconfirmed");
+    Assert(codexErr.AccountKey is null, "Codex error status without ID/email must have null AccountKey");
+
+    var tmp = CreateTempDir();
+    try
+    {
+        var cachePath = Path.Combine(tmp, "snapshots.json");
+        var currentSession = "logon-1";
+        Func<DateTimeOffset, CancellationToken, Task<ProviderSnapshot>> handler = (t, _) =>
+            Task.FromResult(CodexProvider.ParseExchange(new CodexRpcExchangeResult(noIdAccount, null, noIdRateLimits, null), t, currentSession));
+        var coord = new RefreshCoordinator([new StubProvider(ServiceId.Codex, (t, ct) => handler(t, ct))], cachePath, clock: () => baseNow, logonSessionProvider: () => currentSession, timeZoneProvider: () => cst);
+        await coord.RefreshAsync(ServiceId.Codex);
+        Assert(coord.GetSnapshot(ServiceId.Codex)!.HasQuotaData, "unconfirmed Codex displays live reading in-memory");
+
+        var restartedSameSession = new RefreshCoordinator([new StubProvider(ServiceId.Codex, (t, ct) => handler(t, ct))], cachePath, clock: () => baseNow.AddMinutes(5), logonSessionProvider: () => "logon-1", timeZoneProvider: () => cst, loadCache: true);
+        Assert(!restartedSameSession.GetSnapshot(ServiceId.Codex)!.HasQuotaData, "unconfirmed Codex must not reload after restart");
+
+        var restartedOtherSession = new RefreshCoordinator([new StubProvider(ServiceId.Codex, (t, ct) => handler(t, ct))], cachePath, clock: () => baseNow.AddMinutes(5), logonSessionProvider: () => "logon-2", timeZoneProvider: () => cst, loadCache: true);
+        Assert(!restartedOtherSession.GetSnapshot(ServiceId.Codex)!.HasQuotaData, "unconfirmed Codex must not reload across logon sessions");
+
+        // Switching logon session while incoming account cannot be verified clears cached previous account on transient failure.
+        currentSession = "logon-2";
+        handler = (t, _) => Task.FromResult(CodexProvider.ParseExchange(new CodexRpcExchangeResult(noIdAccount, null, null, "HTTP 502"), t, currentSession));
+        await coord.RefreshAsync(ServiceId.Codex);
+        Assert(!coord.GetSnapshot(ServiceId.Codex)!.HasQuotaData, "unconfirmed Codex must clear when logon session changes");
+
+        // Confirmed Codex snapshot from logon-1 must also clear if logon-2 fails without verifiable identity.
+        var confirmedSession1 = CodexProvider.ParseExchange(
+            new CodexRpcExchangeResult("""{"account":{"type":"chatgpt","email":"alice@example.com","planType":"plus"}}""", null, ReadFixture("codex-used-28.json"), null),
+            baseNow,
+            "logon-1");
+        var unconfirmedFailSession2 = CodexProvider.ParseExchange(
+            new CodexRpcExchangeResult(noIdAccount, null, null, "HTTP 502"),
+            baseNow.AddMinutes(2),
+            "logon-2");
+        var mergedCrossSession = RefreshCoordinator.MergeSnapshot(confirmedSession1, unconfirmedFailSession2, baseNow.AddMinutes(2), cst);
+        Assert(!mergedCrossSession.HasQuotaData, "confirmed snapshot must not be retained across logon sessions when identity is unverified");
+
+        // Claude with empty oauthAccount (or plan-only metadata) stays unconfirmed and clears on logon session change.
+        var paths = new CreditShowPaths(Path.Combine(tmp, "data"), Path.Combine(tmp, "settings.json"), Path.Combine(tmp, ".claude.json"));
+        File.WriteAllText(paths.ClaudeSettingsPath, """{"statusLine":{"type":"command","command":"CreditShow.StatusLineBridge.exe"}}""");
+        File.WriteAllText(paths.ClaudeUserStatePath, """{"oauthAccount":{"subscriptionType":"pro"}}""");
+        var envPlanOnly = ClaudeStatusLineBridge.InspectEnvironment(paths);
+        Assert(!envPlanOnly.HasOAuthAccount && envPlanOnly.AccountKey is null, "plan-only oauthAccount must remain unconfirmed");
+
+        File.WriteAllText(paths.ClaudeUserStatePath, """{"oauthAccount":{}}""");
+        var envEmpty = ClaudeStatusLineBridge.InspectEnvironment(paths);
+        Assert(!envEmpty.HasOAuthAccount && envEmpty.AccountKey is null, "empty oauthAccount must remain unconfirmed");
+
+        var payload = Encoding.UTF8.GetBytes(ReadFixture("claude-statusline-full.json"));
+        ClaudeStatusLineBridge.CaptureFromStdinBytes(payload, paths, baseNow, "logon-1");
+        var claudeSameSession = new ClaudeProvider(paths, () => "logon-1", () => cst).ReadSnapshot(baseNow.AddMinutes(1));
+        Assert(!claudeSameSession.IsAccountConfirmed, "Claude snapshot with empty oauthAccount must stay unconfirmed");
+        Assert(claudeSameSession.AccountKey is null, "Claude snapshot with empty oauthAccount must have null AccountKey");
+
+        var claudeOtherSession = new ClaudeProvider(paths, () => "logon-2", () => cst).ReadSnapshot(baseNow.AddMinutes(2));
+        Assert(!claudeOtherSession.HasQuotaData, "unconfirmed Claude snapshot must not appear in another logon session");
+        Assert(!File.Exists(paths.ClaudeBridgeSnapshotPath), "unconfirmed Claude snapshot file cleared on logon session change");
+    }
+    finally
+    {
+        Directory.Delete(tmp, recursive: true);
+    }
+});
+
+await RunTest("Codex preserves stale quota when same account hits 502 after account/read succeeds, and clears on confirmed account switch", async () =>
+{
+    var tmp = CreateTempDir();
+    try
+    {
+        var now = new DateTimeOffset(2026, 12, 10, 6, 32, 0, TimeSpan.Zero); // 14:32 CST
+        const string aliceEmailOnly = """{"account":{"type":"chatgpt","email":"alice@example.com","planType":"plus"},"requiresOpenaiAuth":true}""";
+        const string aliceWithUserId = """{"userId":"user-alice","account":{"type":"chatgpt","email":"alice@example.com","planType":"plus"},"requiresOpenaiAuth":true}""";
+        const string bobEmailOnly = """{"account":{"type":"chatgpt","email":"bob@example.com","planType":"plus"},"requiresOpenaiAuth":true}""";
+        const string bobWithUserId = """{"userId":"user-bob","account":{"type":"chatgpt","email":"alice@example.com","planType":"plus"},"requiresOpenaiAuth":true}""";
+        var rateLimitsJson = ReadFixture("codex-used-28.json"); // includes accountId "acct-demo-001"
+
+        var currentExchange = new CodexRpcExchangeResult(aliceEmailOnly, null, rateLimitsJson, null);
+        var provider = new CodexProvider(new StubCodexClient(() => currentExchange), logonSessionProvider: () => "logon-1");
+        var coordinator = new RefreshCoordinator([provider], Path.Combine(tmp, "snapshots.json"), clock: () => now, logonSessionProvider: () => "logon-1", timeZoneProvider: () => cst);
+
+        var initial = await coordinator.RefreshAsync(ServiceId.Codex);
+        AssertEqual(ProviderState.Ok, initial.State, "initial state");
+        Assert(initial.IsAccountConfirmed, "initial account confirmed");
+
+        // Same account (email-only account/read) with 502 rate-limit failure keeps stale reading.
+        now = now.AddMinutes(5);
+        currentExchange = new CodexRpcExchangeResult(aliceEmailOnly, null, null, "HTTP 502 Bad Gateway");
+        var stale = await coordinator.RefreshAsync(ServiceId.Codex);
+        AssertEqual(ProviderState.Stale, stale.State, "same email-only account stays stale on 502");
+        Assert(stale.IsStale, "stale flag set");
+        Assert(stale.HasQuotaData, "previous windows preserved on 502");
+        AssertEqual("上次 14:32", stale.StatusBadge, "original capture badge preserved");
+
+        // Confirmed switch to another email with 502 clears cached quota.
+        now = now.AddMinutes(1);
+        currentExchange = new CodexRpcExchangeResult(bobEmailOnly, null, null, "HTTP 502 Bad Gateway");
+        var switchedEmail = await coordinator.RefreshAsync(ServiceId.Codex);
+        AssertEqual(ProviderState.Error, switchedEmail.State, "switched account reports error");
+        Assert(!switchedEmail.IsStale && !switchedEmail.HasQuotaData, "old quota cleared on confirmed email change");
+
+        // Same account when account/read carries userId distinct from rateLimits.accountId also retains stale reading on 502.
+        now = now.AddMinutes(1);
+        currentExchange = new CodexRpcExchangeResult(aliceWithUserId, null, rateLimitsJson, null);
+        await coordinator.RefreshAsync(ServiceId.Codex);
+        now = now.AddMinutes(5);
+        currentExchange = new CodexRpcExchangeResult(aliceWithUserId, null, null, "HTTP 502 Bad Gateway");
+        var staleUserId = await coordinator.RefreshAsync(ServiceId.Codex);
+        AssertEqual(ProviderState.Stale, staleUserId.State, "same userId account stays stale on 502");
+        Assert(staleUserId.IsStale && staleUserId.HasQuotaData, "previous windows preserved for userId account on 502");
+
+        // Different userId with same email clears old quota.
+        now = now.AddMinutes(1);
+        currentExchange = new CodexRpcExchangeResult(bobWithUserId, null, null, "HTTP 502 Bad Gateway");
+        var switchedUserId = await coordinator.RefreshAsync(ServiceId.Codex);
+        Assert(!switchedUserId.HasQuotaData, "old quota cleared on confirmed userId change");
+    }
+    finally
+    {
+        Directory.Delete(tmp, recursive: true);
+    }
+});
+
+await RunTest("Replaying identical Claude statusLine quota payload keeps CapturedAtUtc across an hour and updates on new readings", () =>
+{
+    var tmp = CreateTempDir();
+    try
+    {
+        var paths = new CreditShowPaths(Path.Combine(tmp, "data"), Path.Combine(tmp, "settings.json"), Path.Combine(tmp, ".claude.json"));
+        File.WriteAllText(paths.ClaudeUserStatePath, """{"oauthAccount":{"accountUuid":"u-1","organizationUuid":"o-1","subscriptionType":"pro"}}""");
+        File.WriteAllText(paths.ClaudeSettingsPath, """{"statusLine":{"type":"command","command":"CreditShow.StatusLineBridge.exe"}}""");
+
+        var t0 = new DateTimeOffset(2026, 12, 10, 6, 32, 0, TimeSpan.Zero); // 14:32 CST
+        var payloadText = ReadFixture("claude-statusline-full.json");
+        var payloadBytes = Encoding.UTF8.GetBytes(payloadText);
+        ClaudeStatusLineBridge.CaptureFromStdinBytes(payloadBytes, paths, t0, "logon-1");
+
+        // Exact replay 1 hour later must not advance CapturedAtUtc.
+        var t1 = t0.AddHours(1);
+        ClaudeStatusLineBridge.CaptureFromStdinBytes(payloadBytes, paths, t1, "logon-1");
+        var provider = new ClaudeProvider(paths, () => "logon-1", () => cst);
+        var afterReplay = provider.ReadSnapshot(t1);
+        AssertEqual(t0, afterReplay.CapturedAtUtc, "exact replay after 1h keeps original CapturedAtUtc");
+        Assert(afterReplay.IsStale, "replayed reading is aged/stale after 1h");
+        AssertEqual("上次 14:32", afterReplay.StatusBadge, "replayed reading keeps original badge");
+
+        // Reordered keys with identical window metrics also preserve CapturedAtUtc.
+        var reordered = """{"rate_limits":{"seven_day":{"resets_at":1797400000,"used_percentage":65.0},"five_hour":{"resets_at":1796886000,"used_percentage":28.0}}}""";
+        ClaudeStatusLineBridge.CaptureFromStdinBytes(Encoding.UTF8.GetBytes(reordered), paths, t1.AddMinutes(5), "logon-1");
+        AssertEqual(t0, provider.ReadSnapshot(t1.AddMinutes(5)).CapturedAtUtc, "reordered identical reading keeps CapturedAtUtc");
+
+        // Changed usage updates CapturedAtUtc.
+        var t2 = t1.AddMinutes(10);
+        var updatedUsage = payloadText.Replace("28.0", "31.5", StringComparison.Ordinal);
+        ClaudeStatusLineBridge.CaptureFromStdinBytes(Encoding.UTF8.GetBytes(updatedUsage), paths, t2, "logon-1");
+        AssertEqual(t2, provider.ReadSnapshot(t2).CapturedAtUtc, "changed used_percentage updates CapturedAtUtc");
+
+        // Changed resets_at with unchanged percentages also updates CapturedAtUtc.
+        var t3 = t2.AddMinutes(10);
+        var updatedReset = updatedUsage.Replace("1796886000", "1796904000", StringComparison.Ordinal);
+        ClaudeStatusLineBridge.CaptureFromStdinBytes(Encoding.UTF8.GetBytes(updatedReset), paths, t3, "logon-1");
+        AssertEqual(t3, provider.ReadSnapshot(t3).CapturedAtUtc, "changed resets_at updates CapturedAtUtc");
+
+        // Same reading arriving under a different confirmed account records the new account's timestamp.
+        var t4 = t3.AddMinutes(10);
+        File.WriteAllText(paths.ClaudeUserStatePath, """{"oauthAccount":{"accountUuid":"u-2","organizationUuid":"o-2","subscriptionType":"max"}}""");
+        ClaudeStatusLineBridge.CaptureFromStdinBytes(Encoding.UTF8.GetBytes(updatedReset), paths, t4, "logon-1");
+        AssertEqual(t4, provider.ReadSnapshot(t4).CapturedAtUtc, "different account does not inherit prior CapturedAtUtc");
+    }
+    finally
+    {
+        Directory.Delete(tmp, recursive: true);
+    }
+    return Task.CompletedTask;
+});
+
+await RunTest("CLAUDE_CONFIG_DIR directs Claude bridge detection, install, backup isolation, and restore", () =>
+{
+    var tmp = CreateTempDir();
+    var savedConfigDir = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
+    try
+    {
+        var dataDir = Path.Combine(tmp, "data");
+        var configDirA = Path.Combine(tmp, "claude-config-a");
+        var configDirB = Path.Combine(tmp, "claude-config-b");
+        Directory.CreateDirectory(configDirA);
+        Directory.CreateDirectory(configDirB);
+        var bridgeExe = Path.Combine(tmp, ClaudeStatusLineBridge.BridgeExecutableName);
+        File.WriteAllText(bridgeExe, "");
+
+        var settingsA = Path.Combine(configDirA, "settings.json");
+        var userStateA = Path.Combine(configDirA, ".claude.json");
+        File.WriteAllText(settingsA, """{"theme":"dark","statusLine":{"type":"command","command":"echo status-a","padding":1}}""", Encoding.UTF8);
+        File.WriteAllText(userStateA, """{"oauthAccount":{"accountUuid":"u-dir-a","subscriptionType":"max"}}""", Encoding.UTF8);
+
+        var settingsB = Path.Combine(configDirB, "settings.json");
+        File.WriteAllText(settingsB, """{"statusLine":{"type":"command","command":"echo status-b","padding":4}}""", Encoding.UTF8);
+
+        Environment.SetEnvironmentVariable("CLAUDE_CONFIG_DIR", configDirA);
+        var pathsA = new CreditShowPaths(dataDir);
+        AssertEqual(settingsA, pathsA.ClaudeSettingsPath, "settings path from CLAUDE_CONFIG_DIR");
+        AssertEqual(userStateA, pathsA.ClaudeUserStatePath, "user state path from CLAUDE_CONFIG_DIR");
+
+        var beforeA = ClaudeStatusLineBridge.InspectEnvironment(pathsA);
+        Assert(beforeA.SettingsExists && beforeA.HasExistingOtherStatusLine && !beforeA.IsBridgeInstalled, "pre-install inspection in CLAUDE_CONFIG_DIR");
+        Assert(beforeA.HasOAuthAccount && beforeA.PlanLabel == "max", "oauthAccount read from CLAUDE_CONFIG_DIR/.claude.json");
+
+        Assert(ClaudeStatusLineBridge.Install(pathsA, bridgeExe).Success, "install in CLAUDE_CONFIG_DIR A");
+        var afterInstallA = ClaudeStatusLineBridge.InspectEnvironment(pathsA);
+        Assert(afterInstallA.IsBridgeInstalled && afterInstallA.HasBackup, "post-install inspection in CLAUDE_CONFIG_DIR A");
+
+        // Installing in a second CLAUDE_CONFIG_DIR sharing the same DataDirectory preserves A's backup.
+        Environment.SetEnvironmentVariable("CLAUDE_CONFIG_DIR", configDirB);
+        var pathsB = new CreditShowPaths(dataDir);
+        Assert(ClaudeStatusLineBridge.Install(pathsB, bridgeExe).Success, "install in CLAUDE_CONFIG_DIR B");
+
+        Assert(ClaudeStatusLineBridge.Uninstall(pathsB).Success, "uninstall in CLAUDE_CONFIG_DIR B");
+        var restoredB = JsonNode.Parse(File.ReadAllText(settingsB))!.AsObject();
+        AssertEqual("echo status-b", restoredB["statusLine"]!["command"]!.GetValue<string>(), "original command B restored");
+        AssertEqual(4, restoredB["statusLine"]!["padding"]!.GetValue<int>(), "original padding B restored");
+
+        Environment.SetEnvironmentVariable("CLAUDE_CONFIG_DIR", configDirA);
+        Assert(ClaudeStatusLineBridge.Uninstall(new CreditShowPaths(dataDir)).Success, "uninstall in CLAUDE_CONFIG_DIR A");
+        var restoredA = JsonNode.Parse(File.ReadAllText(settingsA))!.AsObject();
+        AssertEqual("echo status-a", restoredA["statusLine"]!["command"]!.GetValue<string>(), "original command A restored");
+        AssertEqual(1, restoredA["statusLine"]!["padding"]!.GetValue<int>(), "original padding A restored");
+        AssertEqual("dark", restoredA["theme"]!.GetValue<string>(), "unrelated setting A preserved");
+        Assert(!ClaudeStatusLineBridge.InspectEnvironment(new CreditShowPaths(dataDir)).IsBridgeInstalled, "post-uninstall inspection reports not installed");
+    }
+    finally
+    {
+        Environment.SetEnvironmentVariable("CLAUDE_CONFIG_DIR", savedConfigDir);
+        Directory.Delete(tmp, recursive: true);
+    }
+    return Task.CompletedTask;
+});
+
+await RunTest("Weekly-only 72% renders only the inner 7-day tray ring (summary and bitmap) while Antigravity keeps hiding Claude/GPT", async () =>
+{
+    await RunOnStaAsync(() =>
+    {
+        var weeklyOnly = new ProviderSnapshot
+        {
+            Service = ServiceId.Codex,
+            DisplayName = "Codex",
+            SourceLabel = CodexProvider.DefaultSource,
+            State = ProviderState.Ok,
+            CapturedAtUtc = baseNow,
+            LastAttemptAtUtc = baseNow,
+            Groups =
+            [
+                new QuotaGroupSnapshot
+                {
+                    Id = "codex",
+                    Windows =
+                    [
+                        new QuotaWindowSnapshot
+                        {
+                            WindowKind = QuotaWindowKind.SevenDay,
+                            DurationMinutes = QuotaMath.SevenDayMinutes,
+                            ValueKind = QuotaValueKind.Percentage,
+                            RemainingPercent = 72.0
+                        }
+                    ]
+                }
+            ]
+        };
+
+        var vm = new MainViewModel([ServiceId.Codex, ServiceId.Antigravity], () => baseNow, () => cst);
+        vm.UpdateSnapshot(weeklyOnly);
+
+        AssertEqual(TrayRingSeverity.Value, vm.TraySummary.Severity, "tray severity");
+        Assert(vm.TraySummary.MinFiveHourFraction is null, "5h tray fraction must stay null for weekly-only payload");
+        Assert(vm.TraySummary.MinSevenDayFraction is > 0.719 and < 0.721, $"7d tray fraction expected 0.72, got {vm.TraySummary.MinSevenDayFraction}");
+        Assert(vm.TraySummary.MinRemainingFraction is > 0.719 and < 0.721, $"min tray fraction expected 0.72, got {vm.TraySummary.MinRemainingFraction}");
+        AssertEqual("CreditShow · 最低剩余 72%", vm.TraySummary.TooltipText, "tray tooltip");
+
+        var disc = vm.Discs.Single().Data;
+        AssertEqual(RingVisualMode.Missing, disc.OuterRing.Mode, "disc outer 5h ring stays missing");
+        AssertEqual(RingVisualMode.Value, disc.InnerRing.Mode, "disc inner 7d ring shows value");
+
+        var (outerRatio, innerRatio) = TrayController.ResolveRingRatios(vm.TraySummary);
+        Assert(outerRatio is null, "tray outer ratio must stay null when only 7d is present");
+        Assert(innerRatio is > 0.719 and < 0.721, "tray inner ratio must be 0.72");
+
+        // Custom-only summary (neither 5h nor 7d) still uses the outer ring fallback.
+        var (customOuter, customInner) = TrayController.ResolveRingRatios(new TrayRingSummary(0.60, null, null, TrayRingSeverity.Value, "CreditShow · 最低剩余 60%"));
+        Assert(customOuter is > 0.599 and < 0.601 && customInner is null, "custom-only maps to outer ring");
+
+        // Pixel inspection of 256x256 dark-taskbar bitmap: outer ring stays at empty track alpha while inner ring draws the 72% arc.
+        using var noDataBmp = TrayController.RenderTrayBitmap(new TrayRingSummary(null, null, null, TrayRingSeverity.NoData, "CreditShow"), 256, isLightTaskbar: false);
+        using var weeklyBmp = TrayController.RenderTrayBitmap(vm.TraySummary, 256, isLightTaskbar: false);
+        foreach (var angleDeg in new[] { -90.0, 0.0, 90.0, 150.0, 215.0 })
+        {
+            var (ox, oy) = SampleRingPoint(51.0, angleDeg);
+            AssertEqual(noDataBmp.GetPixel(ox, oy).A, weeklyBmp.GetPixel(ox, oy).A, $"outer ring track pixel alpha unchanged at {angleDeg}deg");
+        }
+
+        var (iTopX, iTopY) = SampleRingPoint(25.5, -90.0);
+        var (iRightX, iRightY) = SampleRingPoint(25.5, 0.0);
+        var (iBottomX, iBottomY) = SampleRingPoint(25.5, 90.0);
+        var (iGapX, iGapY) = SampleRingPoint(25.5, 225.0); // outside 72% (~259deg clockwise from -90deg -> ends at ~169deg)
+        Assert(weeklyBmp.GetPixel(iTopX, iTopY).A >= 190, "inner 7d arc active at 12 o'clock");
+        Assert(weeklyBmp.GetPixel(iRightX, iRightY).A >= 190, "inner 7d arc active at 3 o'clock");
+        Assert(weeklyBmp.GetPixel(iBottomX, iBottomY).A >= 190, "inner 7d arc active at 6 o'clock");
+        AssertEqual(noDataBmp.GetPixel(iGapX, iGapY).A, weeklyBmp.GetPixel(iGapX, iGapY).A, "inner 7d track uncovered past 72%");
+
+        // Antigravity continues hiding shared Claude / GPT groups from both discs and tray summary.
+        var agy = new ProviderSnapshot
+        {
+            Service = ServiceId.Antigravity,
+            DisplayName = "Antigravity",
+            SourceLabel = AntigravityProvider.DefaultSource,
+            State = ProviderState.Ok,
+            CapturedAtUtc = baseNow,
+            LastAttemptAtUtc = baseNow,
+            Groups =
+            [
+                new QuotaGroupSnapshot
+                {
+                    Id = "gemini",
+                    Name = "Gemini Models",
+                    Windows = [new QuotaWindowSnapshot { WindowKind = QuotaWindowKind.SevenDay, DurationMinutes = QuotaMath.SevenDayMinutes, RemainingPercent = 90.0 }]
+                },
+                new QuotaGroupSnapshot
+                {
+                    Id = "claude-gpt-shared",
+                    Name = "Claude / GPT",
+                    Windows = [new QuotaWindowSnapshot { WindowKind = QuotaWindowKind.FiveHour, DurationMinutes = QuotaMath.FiveHourMinutes, RemainingPercent = 10.0 }]
+                }
+            ]
+        };
+        vm.UpdateSnapshot(agy);
+        AssertEqual(2, vm.Discs.Count, "Claude/GPT shared group hidden from Antigravity discs");
+        Assert(vm.Discs.All(d => !d.Data.Detail.Title.Contains("Claude", StringComparison.OrdinalIgnoreCase) && !d.Data.Detail.Title.Contains("GPT", StringComparison.OrdinalIgnoreCase)), "no Claude/GPT Antigravity disc rendered");
+        Assert(vm.TraySummary.MinFiveHourFraction is null, "hidden Antigravity Claude/GPT 5h window excluded from tray summary");
+    });
+});
+
+await RunTest("LaunchAtStartup defaults to true and StartupRegistration writes, updates, skips dotnet.exe, and removes Run entries", () =>
+{
+    Assert(new AppSettings().LaunchAtStartup, "LaunchAtStartup defaults to true");
+    var legacy = JsonSerializer.Deserialize<AppSettings>("""{"topmost":false,"snapToEdge":true}""", AtomicJsonStore.SerializerOptions)!;
+    Assert(legacy.LaunchAtStartup, "legacy settings without launchAtStartup default to true");
+    var disabled = JsonSerializer.Deserialize<AppSettings>("""{"launchAtStartup":false}""", AtomicJsonStore.SerializerOptions)!;
+    Assert(!disabled.LaunchAtStartup, "explicit launchAtStartup=false is preserved");
+
+    Assert(StartupRegistration.ResolveExecutablePath(@"C:\Program Files\dotnet\dotnet.exe") is null, "dotnet.exe host must not be registered");
+
+    var testSubKey = $@"Software\CreditShowTests_{Guid.NewGuid():N}";
+    var exePathA = @"C:\Apps\CreditShow A\CreditShow.exe";
+    var exePathB = @"C:\Apps\CreditShow B\CreditShow.exe";
+    try
+    {
+        Assert(!StartupRegistration.IsEnabled(exePathA, testSubKey), "initially disabled");
+        Assert(StartupRegistration.TrySetEnabled(true, exePathA, out var err1, testSubKey) && err1 is null, $"enable A: {err1}");
+        Assert(StartupRegistration.IsEnabled(exePathA, testSubKey), "enabled for A");
+        Assert(!StartupRegistration.IsEnabled(exePathB, testSubKey), "path mismatch reports false for B");
+
+        using (var key = Registry.CurrentUser.OpenSubKey(testSubKey, writable: false)!)
+        {
+            AssertEqual($"\"{exePathA}\"", key.GetValue(StartupRegistration.DefaultValueName) as string, "quoted Run command written");
+        }
+
+        Assert(StartupRegistration.TrySetEnabled(true, exePathB, out var err2, testSubKey) && err2 is null, $"update to B: {err2}");
+        Assert(StartupRegistration.IsEnabled(exePathB, testSubKey), "updated to B");
+
+        Assert(StartupRegistration.TrySetEnabled(false, exePathB, out var err3, testSubKey) && err3 is null, $"disable: {err3}");
+        Assert(!StartupRegistration.IsEnabled(exePathB, testSubKey), "removed after disable");
+        Assert(StartupRegistration.TrySetEnabled(false, exePathB, out var err4, testSubKey) && err4 is null, $"idempotent disable: {err4}");
+    }
+    finally
+    {
+        Registry.CurrentUser.DeleteSubKeyTree(testSubKey, throwOnMissingSubKey: false);
+    }
+
+    return Task.CompletedTask;
+});
+
+await RunTest("Detail panel surfaces formatted subscription badges, supports Antigravity manual tier fallback, and omits Gemini Models from title", async () =>
+{
+    AssertEqual("Pro", AppSettings.NormalizeAntigravityPlanLabel(" pro "), "normalize manual tier");
+    AssertEqual("Ultra", AppSettings.NormalizeAntigravityPlanLabel("ULTRA"), "normalize uppercase manual tier");
+    Assert(AppSettings.NormalizeAntigravityPlanLabel("") is null, "empty manual tier clears override");
+    Assert(AppSettings.NormalizeAntigravityPlanLabel("invalid") is null, "unknown manual tier rejected");
+
+    var unknownTierJson = """
+    {
+      "status": "SUCCESS",
+      "command": {
+        "name": "usage",
+        "data": {
+          "tier": "unknown",
+          "groups": [
+            { "name": "Gemini Models", "buckets": [{ "window": "5h", "remaining_fraction": 0.5 }] }
+          ]
+        }
+      }
+    }
+    """;
+    Assert(AntigravityProvider.ParseUsageJson(unknownTierJson, baseNow).PlanLabel is null, "unknown tier ignored");
+
+    await RunOnStaAsync(() =>
+    {
+        var codexSnap = CodexProvider.ParseRateLimitsJson(ReadFixture("codex-used-28.json"), capturedAtUtc: baseNow);
+        var agyNoTier = AntigravityProvider.ParseUsageJson(ReadFixture("agy-shared-groups.json"), baseNow);
+        var vm = new MainViewModel([ServiceId.Codex, ServiceId.Antigravity, ServiceId.Claude], () => baseNow, () => cst);
+        vm.UpdateSnapshots([codexSnap, agyNoTier]);
+
+        var codexDetail = vm.Discs.Single(d => d.Data.Key.Service == ServiceId.Codex).Data.Detail;
+        AssertEqual("Codex", codexDetail.Title, "Codex title");
+        AssertEqual("Plus", codexDetail.PlanBadge, "Codex plan badge");
+        AssertEqual(System.Windows.Visibility.Visible, codexDetail.PlanBadgeVisibility, "Codex plan badge visible");
+
+        var agyDefault = vm.Discs.Single(d => d.Data.Key.Service == ServiceId.Antigravity).Data.Detail;
+        AssertEqual("Antigravity", agyDefault.Title, "Antigravity omits Gemini Models suffix");
+        Assert(agyDefault.PlanBadge is null, "Antigravity defaults to hidden when CLI omits tier");
+        AssertEqual(System.Windows.Visibility.Collapsed, agyDefault.PlanBadgeVisibility, "default Antigravity badge collapsed");
+
+        // Selecting a manual tier displays it immediately without affecting Codex.
+        vm.SetAntigravityPlanOverride("pro");
+        var agyManual = vm.Discs.Single(d => d.Data.Key.Service == ServiceId.Antigravity).Data.Detail;
+        AssertEqual("Pro", agyManual.PlanBadge, "manual Antigravity tier displayed");
+        AssertEqual(System.Windows.Visibility.Visible, agyManual.PlanBadgeVisibility, "manual Antigravity badge visible");
+
+        // Official Antigravity plan label takes precedence over manual override when present.
+        vm.UpdateSnapshot(agyNoTier with { PlanLabel = "ultra" });
+        AssertEqual("Ultra", vm.Discs.Single(d => d.Data.Key.Service == ServiceId.Antigravity).Data.Detail.PlanBadge, "provider tier overrides manual fallback");
+
+        // Signed-out Antigravity hides even the manual tier override.
+        vm.UpdateSnapshot(new ProviderSnapshot
+        {
+            Service = ServiceId.Antigravity,
+            DisplayName = "Antigravity",
+            State = ProviderState.NotSignedIn,
+            StatusBadge = "未登录"
+        });
+        Assert(vm.Discs.Single(d => d.Data.Key.Service == ServiceId.Antigravity).Data.Detail.PlanBadge is null, "signed-out Antigravity hides manual tier");
+
+        // Clearing the override restores hidden state.
+        vm.UpdateSnapshot(agyNoTier);
+        vm.SetAntigravityPlanOverride(null);
+        Assert(vm.Discs.Single(d => d.Data.Key.Service == ServiceId.Antigravity).Data.Detail.PlanBadge is null, "cleared manual tier hidden");
+
+        // Preserves mixed-case plan names and collapses blank/unknown labels.
+        AssertEqual("Google AI Ultra", MainViewModel.FormatPlanBadge("Google AI Ultra"), "preserve mixed case");
+        AssertEqual("Pro", MainViewModel.FormatPlanBadge("PRO"), "uppercase normalized");
+        Assert(MainViewModel.FormatPlanBadge("unknown") is null, "unknown badge hidden");
+        Assert(MainViewModel.FormatPlanBadge("   ") is null, "blank badge hidden");
+
+        // Multi-group non-Gemini Antigravity discs still keep distinct group names.
+        var multiAgy = AntigravityProvider.ParseUsageJson(ReadFixture("agy-count-and-remaining.json"), baseNow);
+        vm.UpdateSnapshot(multiAgy);
+        var agyTitles = vm.Discs.Where(d => d.Data.Key.Service == ServiceId.Antigravity).Select(d => d.Data.Detail.Title).ToArray();
+        AssertEqual("Antigravity · Shared Alpha / Beta", agyTitles[0], "multi-group title 1");
+        AssertEqual("Antigravity · Model CountOnly", agyTitles[1], "multi-group title 2");
+    });
+});
+
+await RunTest("AppVersion parses SemVer tags and orders stable releases above prereleases", () =>
+{
+    Assert(AppUpdater.IsNewerVersion("1.0.0", "v1.0.1"), "patch bump");
+    Assert(AppUpdater.IsNewerVersion("v1.0.9", "1.1.0"), "minor bump");
+    Assert(AppUpdater.IsNewerVersion("1.0.0-beta.1", "1.0.0"), "stable > prerelease");
+    Assert(!AppUpdater.IsNewerVersion("1.0.0", "1.0.0+abc123"), "build metadata equal");
+    Assert(!AppUpdater.IsNewerVersion("1.2.0", "1.1.9"), "older not newer");
+    Assert(!AppVersion.TryParse("not-a-version", out _), "invalid rejected");
+    AssertEqual("1.0.0", AppUpdater.GetCurrentVersion(typeof(CreditShow.App).Assembly), "app assembly version is 1.0.0");
+    return Task.CompletedTask;
+});
+
+await RunTest("AppUpdater checks GitHub Releases API, picks win-x64 zip, and falls back on rate limit", async () =>
+{
+    const string releaseJson = """
+    {
+      "tag_name": "v1.1.0",
+      "name": "CreditShow v1.1.0",
+      "body": "- 新增联网更新\n- 修复若干细节",
+      "html_url": "https://github.com/Syenzzz/CreditShow/releases/tag/v1.1.0",
+      "draft": false,
+      "prerelease": false,
+      "published_at": "2026-12-12T08:00:00Z",
+      "assets": [
+        {
+          "name": "CreditShow-v1.1.0-arm64.zip",
+          "size": 1000,
+          "browser_download_url": "https://github.com/Syenzzz/CreditShow/releases/download/v1.1.0/CreditShow-v1.1.0-arm64.zip"
+        },
+        {
+          "name": "CreditShow-v1.1.0-win-x64.zip",
+          "size": 2048,
+          "digest": "sha256:abcdef0123456789",
+          "browser_download_url": "https://github.com/Syenzzz/CreditShow/releases/download/v1.1.0/CreditShow-v1.1.0-win-x64.zip"
+        }
+      ]
+    }
+    """;
+
+    using var okClient = new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+    {
+        Content = new StringContent(releaseJson, Encoding.UTF8, "application/json")
+    }));
+    var updater = new AppUpdater(okClient);
+    var result = await updater.CheckForUpdatesAsync("1.0.0");
+    AssertEqual(UpdateCheckStatus.UpdateAvailable, result.Status, "update available");
+    Assert(result.Release is not null, "release parsed");
+    AssertEqual("v1.1.0", result.Release!.TagName, "tag");
+    AssertEqual("CreditShow-v1.1.0-win-x64.zip", result.Release.AssetName, "win-x64 asset selected");
+    AssertEqual("abcdef0123456789", result.Release.ExpectedSha256, "sha256 digest parsed");
+
+    var upToDate = await updater.CheckForUpdatesAsync("1.1.0");
+    AssertEqual(UpdateCheckStatus.UpToDate, upToDate.Status, "same version up to date");
+
+    // Rate-limit fallback reads redirected /releases/tag/v1.2.0 URL
+    using var fallbackClient = new HttpClient(new StubHttpHandler(req =>
+    {
+        if (req.RequestUri!.AbsoluteUri.Contains("api.github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return new HttpResponseMessage(HttpStatusCode.Forbidden);
+        }
+
+        var response = new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            RequestMessage = new HttpRequestMessage(HttpMethod.Get, "https://github.com/Syenzzz/CreditShow/releases/tag/v1.2.0")
+        };
+        return response;
+    }));
+    var fallbackUpdater = new AppUpdater(fallbackClient);
+    var fallbackResult = await fallbackUpdater.CheckForUpdatesAsync("1.0.0");
+    AssertEqual(UpdateCheckStatus.UpdateAvailable, fallbackResult.Status, "fallback available");
+    AssertEqual("v1.2.0", fallbackResult.Release!.TagName, "fallback tag");
+    Assert(fallbackResult.Release.DownloadUrl is null, "fallback has no direct zip url");
+});
+
+await RunTest("AppUpdater verifies SHA-256, blocks Zip Slip, and prepares clean self-update payload", async () =>
+{
+    var root = CreateTempDir();
+    try
+    {
+        var updatesRoot = Path.Combine(root, "updates");
+        var targetDir = Path.Combine(root, "app");
+        Directory.CreateDirectory(targetDir);
+        File.WriteAllText(Path.Combine(targetDir, "CreditShow.exe"), "old-binary");
+        Directory.CreateDirectory(Path.Combine(targetDir, "sub"));
+        File.WriteAllText(Path.Combine(targetDir, "sub", "data.txt"), "old-sub");
+
+        // Build a valid nested-root zip package
+        var validZipBytes = BuildZipBytes(
+            ("CreditShow-v1.1.0-win-x64/CreditShow.exe", "new-binary"),
+            ("CreditShow-v1.1.0-win-x64/sub/data.txt", "new-sub"));
+        var validSha = Convert.ToHexString(SHA256.HashData(validZipBytes)).ToLowerInvariant();
+
+        using var downloadClient = new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(validZipBytes)
+        }));
+        var updater = new AppUpdater(downloadClient);
+
+        // SHA-256 mismatch must throw
+        var badRelease = new ReleaseUpdateInfo(
+            "v1.1.0", "1.1.0", "v1.1.0", "", "https://github.com/Syenzzz/CreditShow/releases/tag/v1.1.0",
+            "https://github.com/Syenzzz/CreditShow/releases/download/v1.1.0/CreditShow-v1.1.0-win-x64.zip",
+            "CreditShow-v1.1.0-win-x64.zip", validZipBytes.Length, "0000000000000000", null);
+        var shaFailed = false;
+        try
+        {
+            await updater.DownloadAndPrepareUpdateAsync(badRelease, updatesRoot, targetDir);
+        }
+        catch (InvalidDataException)
+        {
+            shaFailed = true;
+        }
+        Assert(shaFailed, "mismatched sha256 must fail");
+
+        // Valid SHA-256 prepares staging + UTF-8 BOM script
+        var goodRelease = badRelease with { ExpectedSha256 = validSha };
+        var prepared = await updater.DownloadAndPrepareUpdateAsync(goodRelease, updatesRoot, targetDir);
+        Assert(File.Exists(Path.Combine(prepared.StagingDirectory, "CreditShow.exe")), "nested payload resolved");
+        Assert(File.Exists(prepared.ScriptPath), "apply-update.ps1 written");
+        var scriptBytes = File.ReadAllBytes(prepared.ScriptPath);
+        Assert(scriptBytes.Length >= 3 && scriptBytes[0] == 0xEF && scriptBytes[1] == 0xBB && scriptBytes[2] == 0xBF, "ps1 has UTF-8 BOM");
+
+        // Zip Slip archive must be rejected
+        var evilZipPath = Path.Combine(root, "evil.zip");
+        File.WriteAllBytes(evilZipPath, BuildZipBytes(("../escaped.txt", "pwn")));
+        var slipBlocked = false;
+        try
+        {
+            AppUpdater.ExtractZipSafely(evilZipPath, Path.Combine(root, "extract"));
+        }
+        catch (InvalidDataException)
+        {
+            slipBlocked = true;
+        }
+        Assert(slipBlocked, "zip slip must be rejected");
+    }
+    finally
+    {
+        try { Directory.Delete(root, recursive: true); } catch { }
+    }
+});
+
+Console.WriteLine($"SUMMARY: passed={passed}, failed={failed}");
+return failed == 0 ? 0 : 1;
+
+static string CreateTempDir()
+{
+    var dir = Path.Combine(Path.GetTempPath(), "CreditShowTests_" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    return dir;
+}
+
+static (int X, int Y) SampleRingPoint(double logicalRadius, double angleDegrees)
+{
+    var rad = angleDegrees * Math.PI / 180.0;
+    var x = (int)Math.Round((64.0 + logicalRadius * Math.Cos(rad)) * 2.0);
+    var y = (int)Math.Round((64.0 + logicalRadius * Math.Sin(rad)) * 2.0);
+    return (x, y);
+}
+
+static Task RunOnStaAsync(Action action)
+{
+    var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var thread = new Thread(() =>
+    {
+        try
+        {
+            action();
+            tcs.SetResult();
+        }
+        catch (Exception ex)
+        {
+            tcs.SetException(ex);
+        }
+    });
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.Start();
+    return tcs.Task;
+}
+
+static byte[] BuildZipBytes(params (string EntryName, string Content)[] entries)
+{
+    using var ms = new MemoryStream();
+    using (var archive = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+    {
+        foreach (var (name, content) in entries)
+        {
+            var entry = archive.CreateEntry(name);
+            using var writer = new StreamWriter(entry.Open(), Encoding.UTF8);
+            writer.Write(content);
+        }
+    }
+    return ms.ToArray();
+}
+
+sealed class StubProvider(ServiceId service, Func<DateTimeOffset, CancellationToken, Task<ProviderSnapshot>> handler) : IQuotaProvider
+{
+    public ServiceId Service => service;
+    public string DisplayName => QuotaMath.GetDefaultDisplayName(service);
+    public string SourceLabel => QuotaMath.GetDefaultSourceLabel(service);
+    public bool IsPassiveEventSource => false;
+    public Task<ProviderSnapshot> FetchAsync(DateTimeOffset nowUtc, CancellationToken cancellationToken) => handler(nowUtc, cancellationToken);
+}
+
+sealed class StubCodexClient(Func<CodexRpcExchangeResult> handler) : ICodexAppServerClient
+{
+    public Task<CodexRpcExchangeResult> ReadAccountAndRateLimitsAsync(TimeSpan timeout, CancellationToken cancellationToken) =>
+        Task.FromResult(handler());
+}
+
+sealed class StubHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler
+{
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+        Task.FromResult(handler(request));
+}

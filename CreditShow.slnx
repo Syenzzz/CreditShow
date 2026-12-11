@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/CreditShow.Core/CreditShow.Core.csproj" />
+    <Project Path="src/CreditShow.StatusLineBridge/CreditShow.StatusLineBridge.csproj" />
+    <Project Path="src/CreditShow/CreditShow.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/CreditShow.Tests/CreditShow.Tests.csproj" />
+  </Folder>
+</Solution>

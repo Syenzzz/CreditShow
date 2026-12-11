@@ -1,0 +1,7 @@
+{
+  "session_id": "secret-session-empty",
+  "cwd": "C:\\Users\\alice\\another-project",
+  "model": {
+    "id": "claude-sonnet-demo"
+  }
+}

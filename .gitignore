@@ -1,0 +1,27 @@
+# Build outputs
+bin/
+obj/
+publish/
+dist/
+--nologo/
+
+# IDE / Editor
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.DotSettings.user
+
+# Logs & temp
+*.log
+*.tmp
+TestResults/
+Thumbs.db
+Desktop.ini
+
+# Local drafts
+docs/superpowers/
+docs/xiaohongshu/

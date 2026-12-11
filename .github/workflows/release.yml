@@ -14,8 +14,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
@@ -92,12 +90,7 @@ jobs:
           $patchSha256 = (Get-FileHash -Path $patchZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $patchSize = (Get-Item -Path $patchZipPath).Length
 
-          $prevTag = (git describe --tags --abbrev=0 --match 'v*' "${tag}^" 2>$null)
-          if ($LASTEXITCODE -ne 0) { $prevTag = "" }
-          $range = if ([string]::IsNullOrWhiteSpace($prevTag)) { "HEAD" } else { "$prevTag..HEAD" }
-          $subjects = @(git log $range --pretty=format:%s 2>$null)
-          $hasFeat = [bool]($subjects | Where-Object { $_ -match '^feat(\([^)]+\))?!?:' } | Select-Object -First 1)
-          $notes = if ($hasFeat) { "增加了一些功能" } else { "修复了一些bug" }
+          $notes = "增加了一些功能 or 修复了一些bug"
           New-Item -ItemType Directory -Path "dist" -Force | Out-Null
           Set-Content -Path "dist/release-notes.txt" -Value $notes -Encoding utf8NoBOM
           $manifest = [ordered]@{

@@ -326,8 +326,8 @@ public static partial class QuotaMath
 
     public static string GetWindowTitle(QuotaWindowSnapshot window) => window.WindowKind switch
     {
-        QuotaWindowKind.FiveHour => "5 小时剩余",
-        QuotaWindowKind.SevenDay => "7 天剩余",
+        QuotaWindowKind.FiveHour => "5 小时限额",
+        QuotaWindowKind.SevenDay => "周限额",
         _ => FormatCustomRemainingTitle(window.DurationMinutes, window.CustomLabel)
     };
 

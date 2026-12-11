@@ -84,7 +84,7 @@ public sealed class StdioCodexAppServerClient : ICodexAppServerClient
 
         try
         {
-            var initRequest = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"creditshow","version":"1.0.0"},"capabilities":{"experimentalApi":true}}}""";
+            var initRequest = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"creditshow","version":"1.0.1"},"capabilities":{"experimentalApi":true}}}""";
             await process.StandardInput.WriteLineAsync(initRequest.AsMemory(), linkedCts.Token).ConfigureAwait(false);
             await process.StandardInput.FlushAsync(linkedCts.Token).ConfigureAwait(false);
 

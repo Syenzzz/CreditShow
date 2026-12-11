@@ -1089,7 +1089,7 @@ await RunTest("AppVersion parses SemVer tags and orders stable releases above pr
     Assert(!AppUpdater.IsNewerVersion("1.0.0", "1.0.0+abc123"), "build metadata equal");
     Assert(!AppUpdater.IsNewerVersion("1.2.0", "1.1.9"), "older not newer");
     Assert(!AppVersion.TryParse("not-a-version", out _), "invalid rejected");
-    AssertEqual("1.0.0", AppUpdater.GetCurrentVersion(typeof(CreditShow.App).Assembly), "app assembly version is 1.0.0");
+    AssertEqual("1.0.1", AppUpdater.GetCurrentVersion(typeof(CreditShow.App).Assembly), "app assembly version is 1.0.1");
     return Task.CompletedTask;
 });
 
@@ -1222,6 +1222,380 @@ await RunTest("AppUpdater verifies SHA-256, blocks Zip Slip, and prepares clean 
     {
         try { Directory.Delete(root, recursive: true); } catch { }
     }
+});
+
+await RunTest("Detail window progress bars mirror ring layer modes, hide count-only indeterminate bars, and render pill fill pixels", async () =>
+{
+    await RunOnStaAsync(() =>
+    {
+        var vm = new MainViewModel([ServiceId.Codex, ServiceId.Antigravity], () => baseNow, () => cst);
+        var codexSnap = CodexProvider.ParseRateLimitsJson(ReadFixture("codex-used-28.json"), capturedAtUtc: baseNow);
+        var countAgy = AntigravityProvider.ParseUsageJson(ReadFixture("agy-count-and-remaining.json"), baseNow);
+        vm.UpdateSnapshots([codexSnap, countAgy]);
+
+        var codexDisc = vm.Discs.Single(d => d.Data.Key.Service == ServiceId.Codex).Data;
+        var row5 = codexDisc.Detail.Windows[0];
+        var row7 = codexDisc.Detail.Windows[1];
+        AssertEqual("5 小时限额", row5.Label, "5h window label");
+        AssertEqual("周限额", row7.Label, "7d window label");
+        AssertEqual("3 小时后重置", row5.ResetText, "5h countdown reset text");
+        AssertEqual(codexDisc.OuterRing, row5.Bar, "5h bar matches outer ring state");
+        AssertEqual(codexDisc.InnerRing, row7.Bar, "7d bar matches inner ring state");
+        AssertEqual(System.Windows.Visibility.Visible, row5.BarVisibility, "5h bar visible");
+        AssertEqual(System.Windows.Visibility.Visible, row7.BarVisibility, "7d bar visible");
+
+        var exhaustedSnap = CodexProvider.ParseRateLimitsJson(ReadFixture("codex-zero-exhausted.json"), capturedAtUtc: baseNow);
+        vm.UpdateSnapshot(exhaustedSnap);
+        var exhaustedWindows = vm.Discs.Single(d => d.Data.Key.Service == ServiceId.Codex).Data.Detail.Windows;
+        AssertEqual(RingVisualMode.Exhausted, exhaustedWindows[0].Bar.Mode, "0% maps to Exhausted bar");
+        AssertEqual(RingVisualMode.Value, exhaustedWindows[1].Bar.Mode, "<1% stays Value bar");
+        Assert(exhaustedWindows[1].Bar.Fraction is > 0.0 and < 0.01, "sub-1% fraction preserved");
+
+        var weeklyOnlySnap = CodexProvider.ParseRateLimitsJson(ReadFixture("codex-weekly-only.json"), capturedAtUtc: baseNow);
+        vm.UpdateSnapshot(weeklyOnlySnap);
+        var weeklyWindows = vm.Discs.Single(d => d.Data.Key.Service == ServiceId.Codex).Data.Detail.Windows;
+        AssertEqual(RingVisualMode.Missing, weeklyWindows[0].Bar.Mode, "missing 5h maps to Missing bar");
+        AssertEqual(RingVisualMode.Value, weeklyWindows[1].Bar.Mode, "weekly 7d maps to Value bar");
+
+        var pendingSnap = new ProviderSnapshot
+        {
+            Service = ServiceId.Codex,
+            DisplayName = "Codex",
+            State = ProviderState.Stale,
+            IsStale = true,
+            CapturedAtUtc = baseNow.AddHours(-2),
+            Groups =
+            [
+                new QuotaGroupSnapshot
+                {
+                    Id = "codex",
+                    Windows =
+                    [
+                        new QuotaWindowSnapshot
+                        {
+                            WindowKind = QuotaWindowKind.FiveHour,
+                            DurationMinutes = QuotaMath.FiveHourMinutes,
+                            RemainingPercent = 50.0,
+                            ResetsAtUtc = baseNow.AddMinutes(-5)
+                        }
+                    ]
+                }
+            ]
+        };
+        vm.UpdateSnapshot(pendingSnap);
+        var pendingRow = vm.Discs.Single(d => d.Data.Key.Service == ServiceId.Codex).Data.Detail.Windows[0];
+        AssertEqual(RingVisualMode.PendingReset, pendingRow.Bar.Mode, "past reset maps to PendingReset bar");
+        AssertEqual("待更新", pendingRow.ValueText, "pending reset text");
+        Assert(pendingRow.ResetText is null, "pending reset hides reset line");
+
+        var elapsedSnap = new ProviderSnapshot
+        {
+            Service = ServiceId.Codex,
+            DisplayName = "Codex",
+            State = ProviderState.Ok,
+            CapturedAtUtc = baseNow,
+            Groups =
+            [
+                new QuotaGroupSnapshot
+                {
+                    Id = "codex",
+                    Windows =
+                    [
+                        new QuotaWindowSnapshot
+                        {
+                            WindowKind = QuotaWindowKind.FiveHour,
+                            DurationMinutes = QuotaMath.FiveHourMinutes,
+                            RemainingPercent = 50.0,
+                            ResetsAtUtc = baseNow.AddMinutes(-5)
+                        }
+                    ]
+                }
+            ]
+        };
+        vm.UpdateSnapshot(elapsedSnap);
+        AssertEqual("已过重置时间", vm.Discs.Single(d => d.Data.Key.Service == ServiceId.Codex).Data.Detail.Windows[0].ResetText, "already-elapsed captured reset keeps label without duplicate suffix");
+
+        var countWithTotal = vm.Discs.Single(d => d.Data.Detail.Title == "Antigravity · Shared Alpha / Beta").Data.Detail.Windows.Single(w => w.Label == "1 天剩余");
+        AssertEqual(RingVisualMode.Value, countWithTotal.Bar.Mode, "count with total renders Value bar");
+        AssertEqual(System.Windows.Visibility.Visible, countWithTotal.BarVisibility, "count with total bar visible");
+
+        var countOnlyDisc = vm.Discs.Single(d => d.Data.Detail.Title == "Antigravity · Model CountOnly").Data;
+        var countOnly = countOnlyDisc.Detail.Windows.Single(w => w.Label == "周限额");
+        AssertEqual(RingVisualMode.Hidden, countOnly.Bar.Mode, "count-only without total hides bar");
+        AssertEqual(System.Windows.Visibility.Collapsed, countOnly.BarVisibility, "count-only bar collapsed");
+        AssertEqual(RingVisualMode.Missing, countOnlyDisc.InnerRing.Mode, "count-only side ring remains Missing");
+
+        var countEdgeSnap = new ProviderSnapshot
+        {
+            Service = ServiceId.Antigravity,
+            DisplayName = "Antigravity",
+            State = ProviderState.Ok,
+            CapturedAtUtc = baseNow.AddHours(-1),
+            Groups =
+            [
+                new QuotaGroupSnapshot
+                {
+                    Id = "count-edges",
+                    Name = "Count Edges",
+                    Windows =
+                    [
+                        new QuotaWindowSnapshot
+                        {
+                            WindowKind = QuotaWindowKind.FiveHour,
+                            DurationMinutes = QuotaMath.FiveHourMinutes,
+                            ValueKind = QuotaValueKind.Count,
+                            RemainingCount = 0,
+                            TotalCount = 0,
+                            IsExhausted = true,
+                            ResetsAtUtc = baseNow.AddHours(1)
+                        },
+                        new QuotaWindowSnapshot
+                        {
+                            WindowKind = QuotaWindowKind.SevenDay,
+                            DurationMinutes = QuotaMath.SevenDayMinutes,
+                            ValueKind = QuotaValueKind.Count,
+                            RemainingCount = 5,
+                            TotalCount = null,
+                            ResetsAtUtc = baseNow.AddMinutes(-5)
+                        }
+                    ]
+                }
+            ]
+        };
+        vm.UpdateSnapshot(countEdgeSnap);
+        var countEdgeDisc = vm.Discs.Single(d => d.Data.Key.Service == ServiceId.Antigravity).Data;
+        AssertEqual(RingVisualMode.Hidden, countEdgeDisc.Detail.Windows[0].Bar.Mode, "zero count without positive total hides detail bar");
+        AssertEqual(System.Windows.Visibility.Collapsed, countEdgeDisc.Detail.Windows[0].BarVisibility, "zero count detail bar collapsed");
+        AssertEqual(RingVisualMode.Exhausted, countEdgeDisc.OuterRing.Mode, "zero count without positive total preserves Exhausted side ring");
+        AssertEqual(RingVisualMode.Hidden, countEdgeDisc.Detail.Windows[1].Bar.Mode, "pending count without positive total hides detail bar");
+        AssertEqual(System.Windows.Visibility.Collapsed, countEdgeDisc.Detail.Windows[1].BarVisibility, "pending count detail bar collapsed");
+        AssertEqual(RingVisualMode.PendingReset, countEdgeDisc.InnerRing.Mode, "pending count without positive total preserves PendingReset side ring");
+
+        // Render pixel check for 72% Value bar, Exhausted bar, and NaN fraction (track only).
+        byte SampleAlpha(RingLayerState state, int x)
+        {
+            var control = new QuotaProgressBar { Width = 100, Height = 6, Layer = state };
+            control.Measure(new System.Windows.Size(100, 6));
+            control.Arrange(new System.Windows.Rect(0, 0, 100, 6));
+            var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap(100, 6, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+            rtb.Render(control);
+            var pixel = new byte[4];
+            rtb.CopyPixels(new System.Windows.Int32Rect(x, 3, 1, 1), pixel, 4, 0);
+            return pixel[3];
+        }
+
+        Assert(SampleAlpha(row5.Bar, 20) >= 220, "filled segment of 72% bar is luminous");
+        Assert(SampleAlpha(row5.Bar, 90) is > 15 and < 80, "unfilled segment of 72% bar stays subtle track");
+        AssertEqual(SampleAlpha(exhaustedWindows[0].Bar, 20), SampleAlpha(exhaustedWindows[0].Bar, 90), "exhausted bar has uniform track alpha");
+        AssertEqual(SampleAlpha(row5.Bar, 90), SampleAlpha(exhaustedWindows[0].Bar, 20), "exhausted bar matches empty track alpha rather than a filled stale bar");
+
+        var nanLayer = new RingLayerState(RingVisualMode.Value, double.NaN, MonoPalette.ArcOuter, MonoPalette.TrackOuter);
+        AssertEqual(SampleAlpha(row5.Bar, 90), SampleAlpha(nanLayer, 20), "NaN fraction renders track only on left");
+        AssertEqual(SampleAlpha(row5.Bar, 90), SampleAlpha(nanLayer, 90), "NaN fraction renders track only on right");
+
+        var nanControl = new QuotaProgressBar { Width = 100, Height = 6, Layer = nanLayer };
+        nanControl.Measure(new System.Windows.Size(100, 6));
+        nanControl.Arrange(new System.Windows.Rect(0, 0, 100, 6));
+        var nanRtb = new System.Windows.Media.Imaging.RenderTargetBitmap(100, 6, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+        nanRtb.Render(nanControl);
+        var nanDrawing = System.Windows.Media.VisualTreeHelper.GetDrawing(nanControl);
+        Assert(nanDrawing is not null, "NaN progress bar must produce a drawing group");
+        AssertEqual(1, nanDrawing!.Children.Count, "NaN progress bar must emit only the track drawing instruction");
+        AssertEqual(new System.Windows.Rect(0, 0, 100, 6), nanDrawing.Bounds, "NaN progress bar drawing bounds must match Rect(0, 0, 100, 6)");
+    });
+});
+
+await RunTest("Detail popup normalizes embedded newlines from parsed Antigravity data and keeps extreme counts within 232 and 310 DIP", async () =>
+{
+    await RunOnStaAsync(() =>
+    {
+        var newlineJson = """
+        {
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "id": "alpha",
+                  "name": "Alpha\r\nLine2\nLine3\rLine4\u2028Line5",
+                  "buckets": [
+                    {
+                      "window": "Burst\r\nCycle\u2029Label",
+                      "remaining_percent": 60
+                    }
+                  ]
+                },
+                {
+                  "id": "beta",
+                  "name": "Beta",
+                  "buckets": [
+                    {
+                      "window": "5h",
+                      "remaining_percent": 80
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """;
+        var parsedNewline = AntigravityProvider.ParseUsageJson(newlineJson, baseNow);
+        var vm = new MainViewModel([ServiceId.Antigravity], () => baseNow, () => cst);
+        vm.UpdateSnapshot(parsedNewline);
+        var alphaDetail = vm.Discs[0].Data.Detail;
+        AssertEqual("Antigravity · Alpha Line2 Line3 Line4 Line5", alphaDetail.Title, "parsed group title newlines replaced with spaces");
+        AssertEqual("Burst Cycle Label剩余", alphaDetail.Windows[0].Label, "parsed custom period label newlines replaced with spaces");
+
+        if (System.Windows.Application.Current is null)
+        {
+            var app = new CreditShow.App();
+            app.InitializeComponent();
+        }
+
+        const string longLabel = "超长自定义配额周期名称测试单行省略号截断效果验证宽度上限";
+        var maxCountText = $"剩 {long.MaxValue} 次 / {long.MaxValue}";
+        var layoutSnap = new ProviderSnapshot
+        {
+            Service = ServiceId.Antigravity,
+            DisplayName = "Antigravity",
+            PlanLabel = "pro",
+            State = ProviderState.Ok,
+            CapturedAtUtc = baseNow,
+            Groups =
+            [
+                new QuotaGroupSnapshot
+                {
+                    Id = "layout",
+                    Name = "Layout Group",
+                    Windows =
+                    [
+                        new QuotaWindowSnapshot
+                        {
+                            WindowKind = QuotaWindowKind.FiveHour,
+                            DurationMinutes = QuotaMath.FiveHourMinutes,
+                            RemainingPercent = 69,
+                            ResetsAtUtc = baseNow.AddHours(3)
+                        },
+                        new QuotaWindowSnapshot
+                        {
+                            WindowKind = QuotaWindowKind.SevenDay,
+                            DurationMinutes = QuotaMath.SevenDayMinutes,
+                            ValueKind = QuotaValueKind.Count,
+                            RemainingCount = long.MaxValue,
+                            TotalCount = long.MaxValue,
+                            ResetsAtUtc = baseNow.AddDays(5)
+                        },
+                        new QuotaWindowSnapshot
+                        {
+                            WindowKind = QuotaWindowKind.Custom,
+                            CustomLabel = longLabel,
+                            RemainingPercent = 64
+                        }
+                    ]
+                }
+            ]
+        };
+
+        double MeasureUnconstrainedWidth(System.Windows.Controls.TextBlock source)
+        {
+            var probe = new System.Windows.Controls.TextBlock
+            {
+                Text = source.Text,
+                FontFamily = source.FontFamily,
+                FontSize = source.FontSize,
+                FontWeight = source.FontWeight,
+                FontStyle = source.FontStyle,
+                TextWrapping = System.Windows.TextWrapping.NoWrap
+            };
+            System.Windows.Documents.Typography.SetNumeralAlignment(probe, System.Windows.Documents.Typography.GetNumeralAlignment(source));
+            probe.Measure(new System.Windows.Size(double.PositiveInfinity, double.PositiveInfinity));
+            return probe.DesiredSize.Width;
+        }
+
+        static IEnumerable<T> FindDescendants<T>(System.Windows.DependencyObject root) where T : System.Windows.DependencyObject
+        {
+            var count = System.Windows.Media.VisualTreeHelper.GetChildrenCount(root);
+            for (var i = 0; i < count; i++)
+            {
+                var child = System.Windows.Media.VisualTreeHelper.GetChild(root, i);
+                if (child is T match)
+                {
+                    yield return match;
+                }
+
+                foreach (var nested in FindDescendants<T>(child))
+                {
+                    yield return nested;
+                }
+            }
+        }
+
+        var layoutVm = new MainViewModel([ServiceId.Antigravity], () => baseNow, () => cst);
+        layoutVm.UpdateSnapshot(layoutSnap);
+        var window = new MainWindow(layoutVm, new AppSettings(), _ => { }, () => Task.CompletedTask, (_, _) => { }, _ => { }, () => { }, _ => Task.CompletedTask);
+        layoutVm.SelectDetail(layoutVm.Discs[0].Data);
+        var popup = (System.Windows.Controls.Primitives.Popup)window.FindName("DetailPopup");
+        var card = (System.Windows.Controls.Border)popup.Child;
+        popup.Child = null;
+        card.DataContext = layoutVm.ActiveDetail;
+
+        foreach (var cardWidth in new[] { 232.0, 310.0 })
+        {
+            card.Width = cardWidth;
+            card.Measure(new System.Windows.Size(cardWidth + 20.0, double.PositiveInfinity));
+            card.Arrange(new System.Windows.Rect(0, 0, card.DesiredSize.Width, card.DesiredSize.Height));
+            card.UpdateLayout();
+
+            Assert(card.ActualWidth <= cardWidth + 0.01, $"card width stays within {cardWidth} DIP, got {card.ActualWidth}");
+            var textBlocks = FindDescendants<System.Windows.Controls.TextBlock>(card).ToList();
+            var innerRightLimit = card.ActualWidth - 14.0;
+
+            void AssertRow(string expectedLabel, string expectedValue, bool expectLabelTrimmed, bool expectValueTrimmed)
+            {
+                var labelBlock = textBlocks.Single(tb => tb.Text == expectedLabel);
+                var valueBlock = textBlocks.Single(tb => tb.Text == expectedValue);
+                var labelLeft = labelBlock.TranslatePoint(new System.Windows.Point(0, 0), card).X;
+                var labelRight = labelLeft + labelBlock.ActualWidth;
+                var valueLeft = valueBlock.TranslatePoint(new System.Windows.Point(0, 0), card).X;
+                var valueRight = valueLeft + valueBlock.ActualWidth;
+
+                Assert(labelBlock.ActualWidth >= 56.0, $"[{cardWidth}] label '{expectedLabel}' retains visible width, got {labelBlock.ActualWidth}");
+                Assert(valueLeft >= labelRight - 0.1, $"[{cardWidth}] value overlaps label for '{expectedLabel}': {valueLeft} < {labelRight}");
+                Assert(valueRight <= innerRightLimit + 0.2, $"[{cardWidth}] value '{expectedValue}' overflows card inner edge: {valueRight} > {innerRightLimit}");
+                AssertEqual(System.Windows.HorizontalAlignment.Right, valueBlock.HorizontalAlignment, $"[{cardWidth}] value right-aligned");
+                AssertEqual(System.Windows.TextAlignment.Right, valueBlock.TextAlignment, $"[{cardWidth}] value text right-aligned");
+                AssertEqual(System.Windows.TextTrimming.CharacterEllipsis, valueBlock.TextTrimming, $"[{cardWidth}] value trims with ellipsis");
+                AssertEqual(System.Windows.TextWrapping.NoWrap, valueBlock.TextWrapping, $"[{cardWidth}] value stays single-line");
+                AssertEqual(expectedValue, valueBlock.ToolTip as string, $"[{cardWidth}] value tooltip exposes full text");
+
+                var labelNatural = MeasureUnconstrainedWidth(labelBlock);
+                var valueNatural = MeasureUnconstrainedWidth(valueBlock);
+                if (expectLabelTrimmed)
+                {
+                    Assert(labelBlock.ActualWidth < labelNatural, $"[{cardWidth}] long label trims: actual={labelBlock.ActualWidth}, natural={labelNatural}");
+                }
+                else
+                {
+                    Assert(labelBlock.ActualWidth + 0.5 >= labelNatural, $"[{cardWidth}] standard label '{expectedLabel}' fits without trimming");
+                }
+
+                if (expectValueTrimmed)
+                {
+                    Assert(valueBlock.ActualWidth < valueNatural, $"[{cardWidth}] extreme count trims: actual={valueBlock.ActualWidth}, natural={valueNatural}");
+                }
+                else
+                {
+                    Assert(valueBlock.ActualWidth + 0.5 >= valueNatural, $"[{cardWidth}] percentage '{expectedValue}' fits without trimming");
+                }
+            }
+
+            AssertRow("5 小时限额", "69%", expectLabelTrimmed: false, expectValueTrimmed: false);
+            AssertRow("周限额", maxCountText, expectLabelTrimmed: false, expectValueTrimmed: true);
+            AssertRow($"{longLabel}剩余", "64%", expectLabelTrimmed: true, expectValueTrimmed: false);
+        }
+    });
 });
 
 Console.WriteLine($"SUMMARY: passed={passed}, failed={failed}");

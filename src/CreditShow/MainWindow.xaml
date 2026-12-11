@@ -152,7 +152,7 @@
                             BorderThickness="0.9"
                             CornerRadius="15"
                             Margin="10"
-                            MinWidth="204"
+                            MinWidth="232"
                             MaxWidth="310"
                             KeyDown="Window_KeyDown"
                             RenderTransformOrigin="0.5,0.5"
@@ -179,21 +179,29 @@
                                         Background="{StaticResource PopupAmbientSheenBrush}"
                                         IsHitTestVisible="False" />
 
-                                <StackPanel Margin="13,10">
-                                    <Grid Margin="0,0,0,7">
+                                <StackPanel Margin="14,11">
+                                    <Grid Margin="0,0,0,10">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0"
-                                                    Orientation="Horizontal"
-                                                    VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding Title}"
+                                        <Grid Grid.Column="0"
+                                              HorizontalAlignment="Left"
+                                              VerticalAlignment="Center">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0"
+                                                       Text="{Binding Title}"
                                                        FontSize="11.6"
                                                        FontWeight="SemiBold"
                                                        Foreground="{StaticResource TextPrimaryBrush}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       TextWrapping="NoWrap"
                                                        VerticalAlignment="Center" />
                                             <Border x:Name="PlanBadgeBorder"
+                                                    Grid.Column="1"
                                                     Margin="6,0,0,0"
                                                     Padding="5.5,1,5.5,1.5"
                                                     CornerRadius="6"
@@ -206,11 +214,12 @@
                                                            FontSize="9.2"
                                                            FontWeight="Medium"
                                                            Foreground="{StaticResource TextSecondaryBrush}"
-                                                           MaxWidth="140"
+                                                           MaxWidth="110"
                                                            TextTrimming="CharacterEllipsis"
+                                                           TextWrapping="NoWrap"
                                                            VerticalAlignment="Center" />
                                             </Border>
-                                        </StackPanel>
+                                        </Grid>
                                         <TextBlock Grid.Column="1"
                                                    Text="{Binding StatusBadge}"
                                                    FontSize="9.8"
@@ -220,42 +229,56 @@
                                                    Visibility="{Binding BadgeVisibility}" />
                                     </Grid>
 
-                                    <ItemsControl ItemsSource="{Binding Windows}" Focusable="False">
+                                    <ItemsControl ItemsSource="{Binding Windows}" Focusable="False" AlternationCount="1000">
                                         <ItemsControl.ItemTemplate>
                                             <DataTemplate>
-                                                <Grid Margin="0,2.5">
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="Auto" />
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="Auto" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <Grid.RowDefinitions>
-                                                        <RowDefinition Height="Auto" />
-                                                        <RowDefinition Height="Auto" />
-                                                    </Grid.RowDefinitions>
-                                                    <Ellipse Grid.Column="0"
-                                                             Width="5.5" Height="5.5"
-                                                             Fill="{Binding DotBrush}"
-                                                             Margin="0,0,6,0"
-                                                             VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="1"
-                                                               Text="{Binding Label}"
-                                                               FontSize="11"
+                                                <StackPanel>
+                                                    <StackPanel.Style>
+                                                        <Style TargetType="StackPanel">
+                                                            <Setter Property="Margin" Value="0,10,0,0" />
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding (ItemsControl.AlternationIndex), RelativeSource={RelativeSource AncestorType=ContentPresenter}}" Value="0">
+                                                                    <Setter Property="Margin" Value="0" />
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </StackPanel.Style>
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*" MinWidth="58" />
+                                                            <ColumnDefinition Width="Auto" MaxWidth="138" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <TextBlock Grid.Column="0"
+                                                                   Text="{Binding Label}"
+                                                                   FontSize="11"
+                                                                   Foreground="{StaticResource TextSecondaryBrush}"
+                                                                   TextTrimming="CharacterEllipsis"
+                                                                   TextWrapping="NoWrap"
+                                                                   VerticalAlignment="Center" />
+                                                        <TextBlock Grid.Column="1"
+                                                                   Text="{Binding ValueText}"
+                                                                   FontSize="11.6"
+                                                                   FontWeight="SemiBold"
+                                                                   Foreground="{Binding ValueBrush}"
+                                                                   MaxWidth="126"
+                                                                   Margin="12,0,0,0"
+                                                                   HorizontalAlignment="Right"
+                                                                   TextAlignment="Right"
+                                                                   TextTrimming="CharacterEllipsis"
+                                                                   TextWrapping="NoWrap"
+                                                                   ToolTip="{Binding ValueText}"
+                                                                   Typography.NumeralAlignment="Tabular"
+                                                                   VerticalAlignment="Center" />
+                                                    </Grid>
+                                                    <controls:QuotaProgressBar Height="6"
+                                                                               Margin="0,5.5,0,0"
+                                                                               Layer="{Binding Bar}"
+                                                                               Visibility="{Binding BarVisibility}" />
+                                                    <TextBlock Text="{Binding ResetText}"
+                                                               FontSize="9.8"
                                                                Foreground="{StaticResource TextSecondaryBrush}"
-                                                               VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="2"
-                                                               Text="{Binding ValueText}"
-                                                               FontSize="11.8"
-                                                               FontWeight="SemiBold"
-                                                               Foreground="{Binding ValueBrush}"
-                                                               Margin="14,0,0,0"
-                                                               Typography.NumeralAlignment="Tabular"
-                                                               VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2"
-                                                               Text="{Binding ResetText}"
-                                                               FontSize="10"
-                                                               Foreground="{StaticResource TextSecondaryBrush}"
-                                                               Margin="0,2,0,0">
+                                                               Opacity="0.80"
+                                                               Margin="0,4.5,0,0">
                                                         <TextBlock.Style>
                                                             <Style TargetType="TextBlock">
                                                                 <Style.Triggers>
@@ -266,11 +289,11 @@
                                                             </Style>
                                                         </TextBlock.Style>
                                                     </TextBlock>
-                                                </Grid>
+                                                </StackPanel>
                                             </DataTemplate>
                                         </ItemsControl.ItemTemplate>
                                     </ItemsControl>
-                                    <TextBlock Text="{Binding StatusDetail}" TextWrapping="Wrap" Margin="0,6,0,0"
+                                    <TextBlock Text="{Binding StatusDetail}" TextWrapping="Wrap" Margin="0,8,0,0"
                                                FontSize="10.5" Foreground="{StaticResource TextSecondaryBrush}"
                                                Visibility="{Binding StatusDetailVisibility}" />
                                     <StackPanel Orientation="Horizontal" Margin="0,8,0,0"

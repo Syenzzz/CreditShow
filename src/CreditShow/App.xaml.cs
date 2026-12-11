@@ -28,7 +28,7 @@ public partial class App : WpfApplication
     private CreditShowPaths _paths = new();
     private AppSettings _settings = new();
     private AppUpdater? _updater;
-    private string _currentVersion = "1.0.0";
+    private string _currentVersion = "1.0.1";
     private ReleaseUpdateInfo? _availableUpdate;
     private string? _notifiedUpdateTag;
     private UpdateWindow? _updateWindow;

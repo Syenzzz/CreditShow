@@ -29,8 +29,11 @@ public sealed record DetailWindowViewModel(
     string Label,
     string ValueText,
     string? ResetText,
-    MediaBrush DotBrush,
-    MediaBrush ValueBrush);
+    RingLayerState Bar,
+    MediaBrush ValueBrush)
+{
+    public Visibility BarVisibility => Bar.Mode == RingVisualMode.Hidden ? Visibility.Collapsed : Visibility.Visible;
+}
 
 public sealed record QuotaDetailViewModel
 {
@@ -335,7 +338,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
             : (allExhausted ? MonoPalette.GlyphDim : MonoPalette.GlyphActive);
 
         var tooltip = BuildTooltip(subject, badge, w5, w7, customs, snapshot, nowUtc);
-        var detail = BuildDiscDetail(subject, badge, snapshot, _antigravityPlanOverride, w5, w7, customs, nowUtc, tz);
+        var detail = BuildDiscDetail(subject, badge, snapshot, _antigravityPlanOverride, w5, w7, customs, nowUtc);
 
         var itemGap = !previousService.HasValue
             ? 0.0
@@ -468,12 +471,12 @@ public sealed class MainViewModel : INotifyPropertyChanged
         var parts = new List<string> { subject };
         if (w5 is not null)
         {
-            parts.Add($"5 小时剩余 {QuotaMath.FormatCell(w5, snapshot.CapturedAtUtc, nowUtc).Text}");
+            parts.Add($"5 小时限额 {QuotaMath.FormatCell(w5, snapshot.CapturedAtUtc, nowUtc).Text}");
         }
 
         if (w7 is not null)
         {
-            parts.Add($"7 天剩余 {QuotaMath.FormatCell(w7, snapshot.CapturedAtUtc, nowUtc).Text}");
+            parts.Add($"周限额 {QuotaMath.FormatCell(w7, snapshot.CapturedAtUtc, nowUtc).Text}");
         }
 
         foreach (var custom in customs)
@@ -497,25 +500,24 @@ public sealed class MainViewModel : INotifyPropertyChanged
         QuotaWindowSnapshot? w5,
         QuotaWindowSnapshot? w7,
         List<QuotaWindowSnapshot> customs,
-        DateTimeOffset nowUtc,
-        TimeZoneInfo timeZone)
+        DateTimeOffset nowUtc)
     {
         var windowRows = new List<DetailWindowViewModel>();
         if (w5 is not null || w7 is not null || customs.Count == 0)
         {
-            windowRows.Add(BuildDetailWindow("5 小时剩余", w5, isOuterFiveHour: true, snapshot, nowUtc, timeZone));
-            windowRows.Add(BuildDetailWindow("7 天剩余", w7, isOuterFiveHour: false, snapshot, nowUtc, timeZone));
+            windowRows.Add(BuildDetailWindow("5 小时限额", w5, isOuterFiveHour: true, snapshot, nowUtc));
+            windowRows.Add(BuildDetailWindow("周限额", w7, isOuterFiveHour: false, snapshot, nowUtc));
         }
 
         foreach (var custom in customs)
         {
-            windowRows.Add(BuildDetailWindow(QuotaMath.GetWindowTitle(custom), custom, isOuterFiveHour: true, snapshot, nowUtc, timeZone));
+            windowRows.Add(BuildDetailWindow(QuotaMath.GetWindowTitle(custom), custom, isOuterFiveHour: true, snapshot, nowUtc));
         }
 
         var rawPlan = snapshot.PlanLabel ?? (snapshot.Service == ServiceId.Antigravity ? antigravityPlanOverride : null);
         return new QuotaDetailViewModel
         {
-            Title = title,
+            Title = NormalizeSingleLine(title),
             PlanBadge = snapshot.State == ProviderState.NotSignedIn ? null : FormatPlanBadge(rawPlan),
             StatusBadge = badge,
             StatusDetail = !snapshot.HasQuotaData ? snapshot.DetailMessage : null,
@@ -530,41 +532,48 @@ public sealed class MainViewModel : INotifyPropertyChanged
         QuotaWindowSnapshot? window,
         bool isOuterFiveHour,
         ProviderSnapshot snapshot,
-        DateTimeOffset nowUtc,
-        TimeZoneInfo timeZone)
+        DateTimeOffset nowUtc)
     {
         var formatted = QuotaMath.FormatCell(window, snapshot.CapturedAtUtc, nowUtc);
-        var resetText = window?.ResetsAtUtc is { } reset && !formatted.IsPendingReset
-            ? $"重置 {QuotaMath.FormatLocalTimestamp(reset, nowUtc, timeZone: timeZone)} · {QuotaMath.FormatCountdown(reset, nowUtc)}"
-            : null;
+        string? resetText = null;
+        if (window?.ResetsAtUtc is { } reset && !formatted.IsPendingReset)
+        {
+            var countdown = QuotaMath.FormatCountdown(reset, nowUtc);
+            resetText = countdown == "已过重置时间" ? countdown : $"{countdown}后重置";
+        }
         var valueText = window is { ValueKind: QuotaValueKind.Count, TotalCount: > 0 and var total } && !formatted.IsPendingReset
             ? $"{formatted.Text} / {total}"
             : formatted.Text;
 
-        MediaBrush dotBrush;
-        MediaBrush valueBrush;
-        if (formatted.IsMissing)
+        var isCountWithoutPositiveTotal = window is { ValueKind: QuotaValueKind.Count } && window.TotalCount is not > 0;
+        var bar = isCountWithoutPositiveTotal && !formatted.IsMissing
+            ? HiddenRing
+            : BuildLayerState(formatted, isOuterFiveHour, snapshot, forDetailBar: true);
+        var valueBrush = formatted.IsMissing
+            ? MonoPalette.TextMuted
+            : (formatted.IsPendingReset || snapshot.IsStale || formatted.IsExhausted
+                ? MonoPalette.TextSecondary
+                : MonoPalette.TextPrimary);
+
+        return new DetailWindowViewModel(NormalizeSingleLine(label), valueText, resetText, bar, valueBrush);
+    }
+
+    private static string NormalizeSingleLine(string text)
+    {
+        if (text.IndexOfAny(['\r', '\n', '\v', '\f', '\u0085', '\u2028', '\u2029']) < 0)
         {
-            dotBrush = MonoPalette.MissingOuter;
-            valueBrush = MonoPalette.TextMuted;
-        }
-        else if (formatted.IsPendingReset || snapshot.IsStale)
-        {
-            dotBrush = isOuterFiveHour ? MonoPalette.ArcOuterStale : MonoPalette.ArcInnerStale;
-            valueBrush = MonoPalette.TextSecondary;
-        }
-        else if (formatted.IsExhausted)
-        {
-            dotBrush = MonoPalette.ExhaustedTrack;
-            valueBrush = MonoPalette.TextSecondary;
-        }
-        else
-        {
-            dotBrush = isOuterFiveHour ? MonoPalette.ArcOuter : MonoPalette.ArcInner;
-            valueBrush = MonoPalette.TextPrimary;
+            return text;
         }
 
-        return new DetailWindowViewModel(label, valueText, resetText, dotBrush, valueBrush);
+        var normalized = text.Replace("\r\n", " ", StringComparison.Ordinal);
+        return string.Create(normalized.Length, normalized, static (span, src) =>
+        {
+            for (var i = 0; i < src.Length; i++)
+            {
+                var ch = src[i];
+                span[i] = ch is '\r' or '\n' or '\v' or '\f' or '\u0085' or '\u2028' or '\u2029' ? ' ' : ch;
+            }
+        });
     }
 
     private TrayRingSummary ComputeTraySummary(DateTimeOffset nowUtc)
@@ -618,6 +627,15 @@ public sealed class MainViewModel : INotifyPropertyChanged
         DateTimeOffset nowUtc)
     {
         var formatted = QuotaMath.FormatCell(window, snapshot.CapturedAtUtc, nowUtc);
+        return BuildLayerState(formatted, isOuterFiveHour, snapshot, forDetailBar: false);
+    }
+
+    private static RingLayerState BuildLayerState(
+        FormattedQuotaCell formatted,
+        bool isOuterFiveHour,
+        ProviderSnapshot snapshot,
+        bool forDetailBar)
+    {
         if (formatted.IsMissing)
         {
             return isOuterFiveHour ? MissingOuterRing : MissingInnerRing;
@@ -628,17 +646,20 @@ public sealed class MainViewModel : INotifyPropertyChanged
             return new RingLayerState(RingVisualMode.PendingReset, 0, MonoPalette.PendingRing, MonoPalette.PendingRing);
         }
 
+        var track = isOuterFiveHour ? MonoPalette.TrackOuter : MonoPalette.TrackInner;
         if (formatted.IsExhausted)
         {
-            return new RingLayerState(RingVisualMode.Exhausted, 0, MonoPalette.ExhaustedTrack, MonoPalette.ExhaustedTrack);
+            var exhaustedBrush = forDetailBar ? track : MonoPalette.ExhaustedTrack;
+            return new RingLayerState(RingVisualMode.Exhausted, 0, exhaustedBrush, exhaustedBrush);
         }
 
         if (!formatted.ProgressFraction.HasValue)
         {
-            return isOuterFiveHour ? MissingOuterRing : MissingInnerRing;
+            return forDetailBar
+                ? HiddenRing
+                : (isOuterFiveHour ? MissingOuterRing : MissingInnerRing);
         }
 
-        var track = isOuterFiveHour ? MonoPalette.TrackOuter : MonoPalette.TrackInner;
         var arc = snapshot.IsStale
             ? (isOuterFiveHour ? MonoPalette.ArcOuterStale : MonoPalette.ArcInnerStale)
             : (isOuterFiveHour ? MonoPalette.ArcOuter : MonoPalette.ArcInner);

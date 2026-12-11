@@ -1154,6 +1154,107 @@ await RunTest("AppUpdater checks GitHub Releases API, picks win-x64 zip, and fal
     AssertEqual(UpdateCheckStatus.UpdateAvailable, fallbackResult.Status, "fallback available");
     AssertEqual("v1.2.0", fallbackResult.Release!.TagName, "fallback tag");
     Assert(fallbackResult.Release.DownloadUrl is null, "fallback has no direct zip url");
+
+    // Rate-limit fallback reads static latest.json manifest when present (preserving notes, size, URL, and SHA-256)
+    const string manifestJson = """
+    {
+      "tag_name": "v1.3.0",
+      "name": "CreditShow v1.3.0",
+      "body": "- 静态清单免限流更新",
+      "html_url": "https://github.com/Syenzzz/CreditShow/releases/tag/v1.3.0",
+      "draft": false,
+      "prerelease": false,
+      "published_at": "2026-12-13T08:00:00Z",
+      "assets": [
+        {
+          "name": "CreditShow-v1.3.0-win-x64.zip",
+          "size": 4096,
+          "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+          "browser_download_url": "https://github.com/Syenzzz/CreditShow/releases/download/v1.3.0/CreditShow-v1.3.0-win-x64.zip"
+        }
+      ]
+    }
+    """;
+    using var manifestClient = new HttpClient(new StubHttpHandler(req =>
+    {
+        var url = req.RequestUri!.AbsoluteUri;
+        if (url.Contains("api.github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return new HttpResponseMessage(HttpStatusCode.Forbidden);
+        }
+
+        if (url.EndsWith("/latest.json", StringComparison.OrdinalIgnoreCase))
+        {
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(manifestJson, Encoding.UTF8, "application/json")
+            };
+        }
+
+        return new HttpResponseMessage(HttpStatusCode.NotFound);
+    }));
+    var manifestResult = await new AppUpdater(manifestClient).CheckForUpdatesAsync("1.0.1");
+    AssertEqual(UpdateCheckStatus.UpdateAvailable, manifestResult.Status, "manifest fallback available");
+    AssertEqual("v1.3.0", manifestResult.Release!.TagName, "manifest tag");
+    AssertEqual("- 静态清单免限流更新", manifestResult.Release.ReleaseNotes, "manifest release notes");
+    AssertEqual(4096L, manifestResult.Release.AssetSizeBytes, "manifest asset size");
+    AssertEqual("1111111111111111111111111111111111111111111111111111111111111111", manifestResult.Release.ExpectedSha256, "manifest sha256");
+    AssertEqual("https://github.com/Syenzzz/CreditShow/releases/download/v1.3.0/CreditShow-v1.3.0-win-x64.zip", manifestResult.Release.DownloadUrl, "manifest download url");
+
+    // When latest.json is absent (404), redirect fallback inspects expanded_assets and pairs win-x64 zip with its own SHA-256
+    const string armSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const string x64Sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const string expandedHtml = $$"""
+    <ul>
+      <li>
+        <a href="https://evil.example/Syenzzz/CreditShow/releases/download/v1.4.0/CreditShow-v1.4.0-win-x64.zip">evil</a>
+        <span>sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc</span>
+      </li>
+      <li>
+        <a href="/Syenzzz/CreditShow/releases/download/v1.4.0/CreditShow-v1.4.0-arm64.zip">arm64</a>
+        <span>sha256:{{armSha}}</span>
+      </li>
+      <li>
+        <a href="/Syenzzz/CreditShow/releases/download/v1.4.0/CreditShow-v1.4.0-win-x64.zip">x64</a>
+        <span>sha256:{{x64Sha}}</span>
+      </li>
+      <li>
+        <a href="/Syenzzz/CreditShow/archive/refs/tags/v1.4.0.zip">source</a>
+      </li>
+    </ul>
+    """;
+    using var expandedClient = new HttpClient(new StubHttpHandler(req =>
+    {
+        var url = req.RequestUri!.AbsoluteUri;
+        if (url.Contains("api.github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            return new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+        }
+
+        if (url.EndsWith("/latest.json", StringComparison.OrdinalIgnoreCase))
+        {
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }
+
+        if (url.Contains("/releases/expanded_assets/v1.4.0", StringComparison.OrdinalIgnoreCase))
+        {
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(expandedHtml, Encoding.UTF8, "text/html")
+            };
+        }
+
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            RequestMessage = new HttpRequestMessage(HttpMethod.Get, "https://github.com/Syenzzz/CreditShow/releases/tag/v1.4.0")
+        };
+    }));
+    var expandedResult = await new AppUpdater(expandedClient).CheckForUpdatesAsync("1.0.1");
+    AssertEqual(UpdateCheckStatus.UpdateAvailable, expandedResult.Status, "expanded_assets fallback available");
+    AssertEqual("v1.4.0", expandedResult.Release!.TagName, "expanded_assets tag");
+    AssertEqual("CreditShow-v1.4.0-win-x64.zip", expandedResult.Release.AssetName, "expanded_assets selects win-x64 zip");
+    AssertEqual("https://github.com/Syenzzz/CreditShow/releases/download/v1.4.0/CreditShow-v1.4.0-win-x64.zip", expandedResult.Release.DownloadUrl, "expanded_assets download url");
+    AssertEqual(x64Sha, expandedResult.Release.ExpectedSha256, "expanded_assets pairs matching sha256");
 });
 
 await RunTest("AppUpdater verifies SHA-256, blocks Zip Slip, and prepares clean self-update payload", async () =>

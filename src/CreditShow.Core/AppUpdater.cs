@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace CreditShow.Core;
 
@@ -165,26 +166,39 @@ public readonly record struct AppVersion(
     public string ToTag() => $"v{this}";
 }
 
-public sealed class AppUpdater
+public sealed partial class AppUpdater
 {
     public const string RepositoryOwner = "Syenzzz";
     public const string RepositoryName = "CreditShow";
     public const string RepositoryUrl = $"https://github.com/{RepositoryOwner}/{RepositoryName}";
     public const string LatestReleaseApiUrl = $"https://api.github.com/repos/{RepositoryOwner}/{RepositoryName}/releases/latest";
+    public const string LatestReleaseManifestUrl = $"https://github.com/{RepositoryOwner}/{RepositoryName}/releases/latest/download/latest.json";
     public const string LatestReleaseWebUrl = $"https://github.com/{RepositoryOwner}/{RepositoryName}/releases/latest";
+
+    [GeneratedRegex(@"<li\b[^>]*>.*?</li>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.CultureInvariant)]
+    private static partial Regex ListItemRegex();
+
+    [GeneratedRegex(@"href\s*=\s*[""']([^""']+)[""']", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HrefRegex();
+
+    [GeneratedRegex(@"\bsha256:([0-9a-f]{64})\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex Sha256Regex();
 
     private readonly HttpClient _http;
     private readonly string _apiUrl;
     private readonly string _webLatestUrl;
+    private readonly string _latestManifestUrl;
 
     public AppUpdater(
         HttpClient? httpClient = null,
         string? apiUrl = null,
-        string? webLatestUrl = null)
+        string? webLatestUrl = null,
+        string? latestManifestUrl = null)
     {
         _http = httpClient ?? CreateDefaultHttpClient();
         _apiUrl = apiUrl ?? LatestReleaseApiUrl;
         _webLatestUrl = webLatestUrl ?? LatestReleaseWebUrl;
+        _latestManifestUrl = latestManifestUrl ?? LatestReleaseManifestUrl;
     }
 
     public static HttpClient CreateDefaultHttpClient()
@@ -248,7 +262,8 @@ public sealed class AppUpdater
 
             if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
             {
-                return await CheckViaWebRedirectFallbackAsync(parsedCurrent, timeoutCts.Token);
+                return await TryCheckViaManifestAsync(parsedCurrent, timeoutCts.Token, cancellationToken)
+                    ?? await CheckViaWebRedirectFallbackAsync(parsedCurrent, timeoutCts.Token, cancellationToken);
             }
 
             if (response.StatusCode == HttpStatusCode.NotFound)
@@ -267,17 +282,7 @@ public sealed class AppUpdater
             await using var stream = await response.Content.ReadAsStreamAsync(timeoutCts.Token);
             using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: timeoutCts.Token);
             var release = ParseLatestReleaseJson(doc.RootElement);
-            if (release is null)
-            {
-                return new UpdateCheckResult(UpdateCheckStatus.UpToDate, parsedCurrent.ToString());
-            }
-
-            if (AppVersion.TryParse(release.Version, out var remoteVersion) && remoteVersion.CompareTo(parsedCurrent) > 0)
-            {
-                return new UpdateCheckResult(UpdateCheckStatus.UpdateAvailable, parsedCurrent.ToString(), release);
-            }
-
-            return new UpdateCheckResult(UpdateCheckStatus.UpToDate, parsedCurrent.ToString(), release);
+            return BuildUpdateCheckResult(parsedCurrent, release);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -292,14 +297,61 @@ public sealed class AppUpdater
         }
     }
 
+    private static UpdateCheckResult BuildUpdateCheckResult(AppVersion current, ReleaseUpdateInfo? release)
+    {
+        if (release is null)
+        {
+            return new UpdateCheckResult(UpdateCheckStatus.UpToDate, current.ToString());
+        }
+
+        if (AppVersion.TryParse(release.Version, out var remoteVersion) && remoteVersion.CompareTo(current) > 0)
+        {
+            return new UpdateCheckResult(UpdateCheckStatus.UpdateAvailable, current.ToString(), release);
+        }
+
+        return new UpdateCheckResult(UpdateCheckStatus.UpToDate, current.ToString(), release);
+    }
+
+    private async Task<UpdateCheckResult?> TryCheckViaManifestAsync(
+        AppVersion current,
+        CancellationToken requestToken,
+        CancellationToken outerCancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(_latestManifestUrl))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, _latestManifestUrl);
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestToken);
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            await using var stream = await response.Content.ReadAsStreamAsync(requestToken);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: requestToken);
+            var release = ParseLatestReleaseJson(doc.RootElement);
+            return release is null ? null : BuildUpdateCheckResult(current, release);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException
+            && !outerCancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
     private async Task<UpdateCheckResult> CheckViaWebRedirectFallbackAsync(
         AppVersion current,
-        CancellationToken cancellationToken)
+        CancellationToken requestToken,
+        CancellationToken outerCancellationToken)
     {
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, _webLatestUrl);
-            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestToken);
             var finalUri = response.RequestMessage?.RequestUri;
             if (!response.IsSuccessStatusCode || finalUri is null)
             {
@@ -315,16 +367,24 @@ public sealed class AppUpdater
                 return new UpdateCheckResult(UpdateCheckStatus.UpToDate, current.ToString());
             }
 
+            string? downloadUrl = null;
+            string? assetName = null;
+            string? expectedSha256 = null;
+            if (remoteVersion.CompareTo(current) > 0)
+            {
+                (downloadUrl, assetName, expectedSha256) = await TryResolveExpandedAssetAsync(finalUri, tag, requestToken, outerCancellationToken);
+            }
+
             var release = new ReleaseUpdateInfo(
                 TagName: tag,
                 Version: remoteVersion.ToString(),
                 Title: $"CreditShow {tag}",
                 ReleaseNotes: string.Empty,
                 ReleasePageUrl: finalUri.AbsoluteUri,
-                DownloadUrl: null,
-                AssetName: null,
+                DownloadUrl: downloadUrl,
+                AssetName: assetName,
                 AssetSizeBytes: null,
-                ExpectedSha256: null,
+                ExpectedSha256: expectedSha256,
                 PublishedAtUtc: null);
 
             var status = remoteVersion.CompareTo(current) > 0
@@ -332,7 +392,7 @@ public sealed class AppUpdater
                 : UpdateCheckStatus.UpToDate;
             return new UpdateCheckResult(status, current.ToString(), release);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (outerCancellationToken.IsCancellationRequested)
         {
             throw;
         }
@@ -343,6 +403,98 @@ public sealed class AppUpdater
                 current.ToString(),
                 ErrorMessage: $"无法连接 GitHub：{ex.Message}");
         }
+    }
+
+    private async Task<(string? Url, string? Name, string? Sha256)> TryResolveExpandedAssetAsync(
+        Uri releaseUri,
+        string tag,
+        CancellationToken requestToken,
+        CancellationToken outerCancellationToken)
+    {
+        if (!releaseUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            return (null, null, null);
+        }
+
+        try
+        {
+            var expandedUri = new Uri(releaseUri, $"/{RepositoryOwner}/{RepositoryName}/releases/expanded_assets/{Uri.EscapeDataString(tag)}");
+            using var request = new HttpRequestMessage(HttpMethod.Get, expandedUri);
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, requestToken);
+            if (!response.IsSuccessStatusCode)
+            {
+                return (null, null, null);
+            }
+
+            var html = await response.Content.ReadAsStringAsync(requestToken);
+            return ParseExpandedAssetsHtml(html, releaseUri, tag);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or UriFormatException
+            && !outerCancellationToken.IsCancellationRequested)
+        {
+            return (null, null, null);
+        }
+    }
+
+    internal static (string? Url, string? Name, string? Sha256) ParseExpandedAssetsHtml(string html, Uri releaseUri, string tag)
+    {
+        if (string.IsNullOrWhiteSpace(html)
+            || !releaseUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            return (null, null, null);
+        }
+
+        var expectedPrefix = $"/{RepositoryOwner}/{RepositoryName}/releases/download/{Uri.EscapeDataString(tag)}/";
+        (string? Url, string? Name, string? Sha256, int Score) best = (null, null, null, int.MinValue);
+
+        foreach (Match itemMatch in ListItemRegex().Matches(html))
+        {
+            var itemHtml = itemMatch.Value;
+            string? matchedUrl = null;
+            string? matchedName = null;
+            var matchedScore = int.MinValue;
+
+            foreach (Match hrefMatch in HrefRegex().Matches(itemHtml))
+            {
+                var rawHref = WebUtility.HtmlDecode(hrefMatch.Groups[1].Value).Trim();
+                if (!Uri.TryCreate(releaseUri, rawHref, out var assetUri)
+                    || !assetUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
+                    || !assetUri.Host.Equals(releaseUri.Host, StringComparison.OrdinalIgnoreCase)
+                    || !assetUri.AbsolutePath.StartsWith(expectedPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var relativeSegment = assetUri.AbsolutePath[expectedPrefix.Length..];
+                if (string.IsNullOrEmpty(relativeSegment) || relativeSegment.Contains('/') || relativeSegment.Contains('\\'))
+                {
+                    continue;
+                }
+
+                var name = Uri.UnescapeDataString(relativeSegment);
+                if (name.Contains('/') || name.Contains('\\') || !name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var score = ScoreWindowsZipAsset(name);
+                if (score > matchedScore)
+                {
+                    matchedUrl = assetUri.GetLeftPart(UriPartial.Path);
+                    matchedName = name;
+                    matchedScore = score;
+                }
+            }
+
+            if (matchedScore > best.Score)
+            {
+                var shaMatch = Sha256Regex().Match(itemHtml);
+                var sha256 = shaMatch.Success ? shaMatch.Groups[1].Value.ToLowerInvariant() : null;
+                best = (matchedUrl, matchedName, sha256, matchedScore);
+            }
+        }
+
+        return best.Score == int.MinValue ? (null, null, null) : (best.Url, best.Name, best.Sha256);
     }
 
     public static string? ExtractTagFromReleaseUri(Uri uri)
@@ -447,12 +599,7 @@ public sealed class AppUpdater
                 continue;
             }
 
-            var score = 0;
-            if (name.Contains("win-x64", StringComparison.OrdinalIgnoreCase)) score += 100;
-            else if (name.Contains("win", StringComparison.OrdinalIgnoreCase)) score += 50;
-            if (name.Contains("creditshow", StringComparison.OrdinalIgnoreCase)) score += 20;
-            if (name.Contains("framework", StringComparison.OrdinalIgnoreCase)) score -= 30;
-            if (name.Contains("arm64", StringComparison.OrdinalIgnoreCase)) score -= 80;
+            var score = ScoreWindowsZipAsset(name);
 
             if (score > best.Score)
             {
@@ -472,6 +619,17 @@ public sealed class AppUpdater
         }
 
         return best.Score == int.MinValue ? (null, null, null, null) : (best.Url, best.Name, best.Size, best.Sha256);
+    }
+
+    private static int ScoreWindowsZipAsset(string name)
+    {
+        var score = 0;
+        if (name.Contains("win-x64", StringComparison.OrdinalIgnoreCase)) score += 100;
+        else if (name.Contains("win", StringComparison.OrdinalIgnoreCase)) score += 50;
+        if (name.Contains("creditshow", StringComparison.OrdinalIgnoreCase)) score += 20;
+        if (name.Contains("framework", StringComparison.OrdinalIgnoreCase)) score -= 30;
+        if (name.Contains("arm64", StringComparison.OrdinalIgnoreCase)) score -= 80;
+        return score;
     }
 
     public async Task<PreparedUpdate> DownloadAndPrepareUpdateAsync(

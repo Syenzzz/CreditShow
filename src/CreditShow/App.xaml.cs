@@ -28,7 +28,7 @@ public partial class App : WpfApplication
     private CreditShowPaths _paths = new();
     private AppSettings _settings = new();
     private AppUpdater? _updater;
-    private string _currentVersion = "1.0.2";
+    private string _currentVersion = "1.0.3";
     private ReleaseUpdateInfo? _availableUpdate;
     private string? _notifiedUpdateTag;
     private UpdateWindow? _updateWindow;
@@ -78,11 +78,12 @@ public partial class App : WpfApplication
         var serviceOrder = _settings.GetNormalizedServiceOrder();
         var visibleServices = _settings.GetNormalizedVisibleServices();
 
+        var agyPath = Environment.GetEnvironmentVariable("CREDITSHOW_AGY_PATH");
         var providers = new IQuotaProvider[]
         {
             new CodexProvider(),
             new ClaudeProvider(_paths),
-            new AntigravityProvider()
+            new AntigravityProvider(overrideExecutablePath: string.IsNullOrWhiteSpace(agyPath) ? null : agyPath)
         };
 
         _coordinator = new RefreshCoordinator(providers, _paths.SnapshotsCachePath);

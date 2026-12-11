@@ -68,7 +68,7 @@
 | 服务 | 本地取数方式 | 前置条件 | 说明 |
 | :--- | :--- | :--- | :--- |
 | **OpenAI Codex** | `codex` CLI 本地 `rateLimits/read` | 已在本机登录 Codex CLI 订阅账号 | 仅读取账户限额，不创建会话、不消耗额外 Token |
-| **Google Antigravity** | `agy usage --json` | 已在本机安装并登录 Antigravity CLI | 自动合并共享配额模型组，支持在右键菜单中手动标注 Google 订阅档位（`Free` / `Plus` / `Pro` / `Ultra`） |
+| **Google Antigravity** | `agy usage --json` | 已在本机安装 Antigravity CLI（`agy`） | 仅使用 Antigravity App 时补装 `agy` 即可复用本地登录与订阅配额，无需改用终端；自动合并共享配额模型组，支持在右键菜单手动标注 Google 订阅档位（`Free` / `Plus` / `Pro` / `Ultra`） |
 | **Anthropic Claude** | `CreditShow.StatusLineBridge.exe` 状态栏桥接 | 已启用 Claude Code | 网页、桌面与 Claude Code 共用额度；点击弹窗内「接入状态栏」一键配置，卸载时无损还原原有状态栏 |
 
 > **网络边界说明**：额度采集与账号指纹校验全部在本地完成，持久化文件仅保存展示所需的余量数值与重置时间（位于 `%LocalAppData%\CreditShow`），自动剔除会话、工作目录与项目路径。应用发起的外部请求仅用于向 `Syenzzz/CreditShow` 检查及下载新版 Release。
@@ -122,6 +122,7 @@
 | :--- | :--- |
 | `CREDITSHOW_DISABLE_UPDATE_CHECK` | 设为任意非空值以关闭启动及后台定时更新检测 |
 | `CREDITSHOW_DATA_DIR` | 指定配置、快照缓存与更新暂存目录（默认 `%LocalAppData%\CreditShow`） |
+| `CREDITSHOW_AGY_PATH` | 显式覆盖 `agy.exe` 路径（未设置时自动查找 `PATH` 与 `%LocalAppData%\agy\bin\agy.exe`） |
 | `CLAUDE_CONFIG_DIR` | 自定义 Claude Code 配置目录（与官方 CLI 约定一致） |
 | `CREDITSHOW_CLAUDE_SETTINGS` | 显式覆盖 Claude `settings.json` 路径 |
 | `CREDITSHOW_CLAUDE_USER_STATE` | 显式覆盖 Claude `.claude.json` 路径 |

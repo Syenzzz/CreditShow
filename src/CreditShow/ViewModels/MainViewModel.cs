@@ -43,10 +43,12 @@ public sealed record QuotaDetailViewModel
     public string? StatusDetail { get; init; }
     public bool IsClaude { get; init; }
     public bool CanConnectClaude { get; init; }
+    public bool CanInstallAntigravityCli { get; init; }
     public Visibility PlanBadgeVisibility => string.IsNullOrWhiteSpace(PlanBadge) ? Visibility.Collapsed : Visibility.Visible;
     public Visibility StatusDetailVisibility => string.IsNullOrWhiteSpace(StatusDetail) ? Visibility.Collapsed : Visibility.Visible;
     public Visibility ClaudeActionsVisibility => IsClaude ? Visibility.Visible : Visibility.Collapsed;
     public Visibility ClaudeConnectVisibility => CanConnectClaude ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility AntigravityInstallVisibility => CanInstallAntigravityCli ? Visibility.Visible : Visibility.Collapsed;
     public IReadOnlyList<DetailWindowViewModel> Windows { get; init; } = [];
     public Visibility BadgeVisibility => string.IsNullOrWhiteSpace(StatusBadge) ? Visibility.Collapsed : Visibility.Visible;
 }
@@ -635,6 +637,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
             StatusDetail = !snapshot.HasQuotaData ? snapshot.DetailMessage : null,
             IsClaude = snapshot.Service == ServiceId.Claude,
             CanConnectClaude = snapshot.Service == ServiceId.Claude && snapshot.State == ProviderState.NotConfigured,
+            CanInstallAntigravityCli = snapshot.Service == ServiceId.Antigravity
+                && snapshot.State == ProviderState.Unavailable
+                && string.Equals(snapshot.StatusBadge, "未安装", StringComparison.Ordinal),
             Windows = windowRows
         };
     }

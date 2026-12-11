@@ -1089,7 +1089,7 @@ await RunTest("AppVersion parses SemVer tags and orders stable releases above pr
     Assert(!AppUpdater.IsNewerVersion("1.0.0", "1.0.0+abc123"), "build metadata equal");
     Assert(!AppUpdater.IsNewerVersion("1.2.0", "1.1.9"), "older not newer");
     Assert(!AppVersion.TryParse("not-a-version", out _), "invalid rejected");
-    AssertEqual("1.0.2", AppUpdater.GetCurrentVersion(typeof(CreditShow.App).Assembly), "app assembly version is 1.0.2");
+    AssertEqual("1.0.3", AppUpdater.GetCurrentVersion(typeof(CreditShow.App).Assembly), "app assembly version is 1.0.3");
     return Task.CompletedTask;
 });
 
@@ -2003,6 +2003,92 @@ await RunTest("Custom service order normalizes, persists across JSON/visibility 
         Assert(topThree.SequenceEqual(["Codex", "Claude", "Antigravity"]), "context menu service checkboxes follow custom order");
         Assert(menu.Items[3] is System.Windows.Controls.Separator, "separator remains after the three service items");
     });
+});
+
+await RunTest("Antigravity missing CLI guidance differentiates desktop App install and exposes install actions only when missing", async () =>
+{
+    var tmp = CreateTempDir();
+    try
+    {
+        var fakeAgy = Path.Combine(tmp, "agy.exe");
+        File.WriteAllText(fakeAgy, "");
+        AssertEqual(fakeAgy, ExecutableLocator.FindAgyExecutable($"\"{fakeAgy}\""), "quoted override agy path resolves");
+        Assert(ExecutableLocator.FindAgyExecutable(Path.Combine(tmp, "missing-agy.exe")) is null, "missing override returns null");
+
+        var missingOverride = Path.Combine(tmp, "missing-agy.exe");
+        var withAppProvider = new AntigravityProvider(
+            overrideExecutablePath: missingOverride,
+            logonSessionProvider: () => "sess-1",
+            desktopAppDetector: () => true);
+        var withAppSnap = await withAppProvider.FetchAsync(baseNow, CancellationToken.None);
+        AssertEqual(ProviderState.Unavailable, withAppSnap.State, "missing cli with app state");
+        AssertEqual("未安装", withAppSnap.StatusBadge, "missing cli badge");
+        Assert(withAppSnap.DetailMessage is not null && withAppSnap.DetailMessage.Contains("桌面端") && withAppSnap.DetailMessage.Contains("共享登录与额度"), "desktop app guidance mentions shared auth/quota");
+
+        var noAppProvider = new AntigravityProvider(
+            overrideExecutablePath: missingOverride,
+            logonSessionProvider: () => "sess-1",
+            desktopAppDetector: () => false);
+        var noAppSnap = await noAppProvider.FetchAsync(baseNow, CancellationToken.None);
+        AssertEqual(ProviderState.Unavailable, noAppSnap.State, "missing cli without app state");
+        AssertEqual("未安装", noAppSnap.StatusBadge, "missing cli without app badge");
+        Assert(noAppSnap.DetailMessage is not null && !noAppSnap.DetailMessage.Contains("桌面端"), "generic missing cli guidance");
+
+        var apiKeySnap = AntigravityProvider.ParseProcessResult(
+            new ProcessRunResult(1, "", "API key authentication is not supported for usage."),
+            baseNow,
+            "sess-1");
+        AssertEqual(ProviderState.Unavailable, apiKeySnap.State, "api key unavailable state");
+        AssertEqual("不适用", apiKeySnap.StatusBadge, "api key badge");
+
+        var okSnap = AntigravityProvider.ParseUsageJson(ReadFixture("agy-shared-groups.json"), baseNow, "sess-1");
+
+        await RunOnStaAsync(() =>
+        {
+            var vm = new MainViewModel(visibleServices: [ServiceId.Antigravity], clock: () => baseNow, timeZoneProvider: () => cst);
+            vm.UpdateSnapshot(withAppSnap);
+            var missingDetail = vm.Discs.Single().Data.Detail;
+            Assert(missingDetail.CanInstallAntigravityCli, "missing agy enables install actions");
+            AssertEqual(System.Windows.Visibility.Visible, missingDetail.AntigravityInstallVisibility, "missing agy shows install actions");
+
+            vm.SelectDetail(vm.Discs.Single().Data);
+            var window = new MainWindow(
+                vm,
+                new AppSettings { VisibleServices = [ServiceId.Antigravity] },
+                _ => { },
+                () => Task.CompletedTask,
+                (_, _) => { },
+                _ => { },
+                () => { },
+                _ => Task.CompletedTask);
+            var popup = (System.Windows.Controls.Primitives.Popup)window.FindName("DetailPopup");
+            var detailCard = (System.Windows.Controls.Border)popup.Child;
+            popup.Child = null;
+            detailCard.DataContext = vm.ActiveDetail;
+            var installPanel = (System.Windows.Controls.StackPanel)window.FindName("AntigravityInstallActions");
+            var copyRun = (System.Windows.Documents.Run)window.FindName("CopyAgyInstallText");
+            AssertEqual("复制安装命令", copyRun.Text, "default copy install command label");
+            detailCard.Measure(new System.Windows.Size(310, double.PositiveInfinity));
+            detailCard.Arrange(new System.Windows.Rect(0, 0, detailCard.DesiredSize.Width, detailCard.DesiredSize.Height));
+            detailCard.UpdateLayout();
+            AssertEqual(System.Windows.Visibility.Visible, installPanel.Visibility, "install actions panel visible in detail card");
+            Assert(detailCard.ActualWidth >= 232.0 - 0.01 && detailCard.ActualWidth <= 310.0 + 0.01, $"detail card width stays within 232..310 DIP, got {detailCard.ActualWidth}");
+
+            vm.UpdateSnapshot(apiKeySnap);
+            detailCard.DataContext = vm.ActiveDetail;
+            detailCard.UpdateLayout();
+            Assert(!vm.Discs.Single().Data.Detail.CanInstallAntigravityCli, "api key unavailable hides install actions");
+            AssertEqual(System.Windows.Visibility.Collapsed, vm.Discs.Single().Data.Detail.AntigravityInstallVisibility, "api key hides install panel");
+            AssertEqual(System.Windows.Visibility.Collapsed, installPanel.Visibility, "api key collapses rendered install panel");
+
+            vm.UpdateSnapshot(okSnap);
+            Assert(vm.Discs.All(d => !d.Data.Detail.CanInstallAntigravityCli), "healthy agy snapshot hides install actions");
+        });
+    }
+    finally
+    {
+        Directory.Delete(tmp, recursive: true);
+    }
 });
 
 Console.WriteLine($"SUMMARY: passed={passed}, failed={failed}");

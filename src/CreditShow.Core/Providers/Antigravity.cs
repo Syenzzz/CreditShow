@@ -6,21 +6,26 @@ namespace CreditShow.Core.Providers;
 public sealed class AntigravityProvider : IQuotaProvider
 {
     public const string DefaultSource = "agy usage --json";
+    public const string WindowsInstallCommand = "irm https://antigravity.google/cli/install.ps1 | iex";
+    public const string OfficialInstallDocsUrl = "https://antigravity.google/docs/getting-started?tab=cli#setup";
     private readonly IProcessRunner _processRunner;
     private readonly string? _overrideExecutablePath;
     private readonly TimeSpan _timeout;
     private readonly Func<string> _logonSessionProvider;
+    private readonly Func<bool> _desktopAppDetector;
 
     public AntigravityProvider(
         IProcessRunner? processRunner = null,
         string? overrideExecutablePath = null,
         TimeSpan? timeout = null,
-        Func<string>? logonSessionProvider = null)
+        Func<string>? logonSessionProvider = null,
+        Func<bool>? desktopAppDetector = null)
     {
         _processRunner = processRunner ?? new SystemProcessRunner();
         _overrideExecutablePath = overrideExecutablePath;
         _timeout = timeout ?? TimeSpan.FromSeconds(25);
         _logonSessionProvider = logonSessionProvider ?? AccountFingerprint.GetCurrentLogonSessionId;
+        _desktopAppDetector = desktopAppDetector ?? ExecutableLocator.IsAntigravityDesktopAppInstalled;
     }
 
     public ServiceId Service => ServiceId.Antigravity;
@@ -33,18 +38,22 @@ public sealed class AntigravityProvider : IQuotaProvider
         var executable = ExecutableLocator.FindAgyExecutable(_overrideExecutablePath);
         if (executable is null)
         {
-            return CreateStatus(ProviderState.Unavailable, "未安装", "未找到 agy 可执行文件。", nowUtc, _logonSessionProvider());
+            return CreateMissingCliStatus(nowUtc, _logonSessionProvider(), _desktopAppDetector());
         }
 
         var result = await _processRunner.RunAsync(executable, ["usage", "--json"], _timeout, cancellationToken).ConfigureAwait(false);
-        return ParseProcessResult(result, nowUtc, _logonSessionProvider());
+        return ParseProcessResult(result, nowUtc, _logonSessionProvider(), _desktopAppDetector());
     }
 
-    public static ProviderSnapshot ParseProcessResult(ProcessRunResult result, DateTimeOffset nowUtc, string? logonSessionId = null)
+    public static ProviderSnapshot ParseProcessResult(
+        ProcessRunResult result,
+        DateTimeOffset nowUtc,
+        string? logonSessionId = null,
+        bool? desktopAppInstalled = null)
     {
         if (result.NotFound)
         {
-            return CreateStatus(ProviderState.Unavailable, "未安装", "未找到 agy 可执行文件。", nowUtc, logonSessionId);
+            return CreateMissingCliStatus(nowUtc, logonSessionId, desktopAppInstalled ?? false);
         }
 
         var combinedError = string.IsNullOrWhiteSpace(result.StdErr) ? result.StdOut : result.StdErr;
@@ -528,6 +537,14 @@ public sealed class AntigravityProvider : IQuotaProvider
         }
 
         return CreateStatus(ProviderState.Error, "查询失败", string.IsNullOrEmpty(summary) ? "未能读取 Antigravity 额度。" : summary, nowUtc, logonSessionId);
+    }
+
+    private static ProviderSnapshot CreateMissingCliStatus(DateTimeOffset nowUtc, string? logonSessionId, bool desktopAppInstalled)
+    {
+        var detail = desktopAppInstalled
+            ? "桌面端未内置额度接口，请补装 agy CLI（与 App 共享登录与额度）。"
+            : "未找到 agy CLI，安装后即可读取 Antigravity 额度。";
+        return CreateStatus(ProviderState.Unavailable, "未安装", detail, nowUtc, logonSessionId);
     }
 
     private static ProviderSnapshot CreateStatus(

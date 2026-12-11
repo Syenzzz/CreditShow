@@ -183,7 +183,8 @@ public static class ExecutableLocator
     {
         if (!string.IsNullOrWhiteSpace(overridePath))
         {
-            return File.Exists(overridePath) ? overridePath : null;
+            var normalized = overridePath.Trim().Trim('"');
+            return !string.IsNullOrWhiteSpace(normalized) && File.Exists(normalized) ? normalized : null;
         }
 
         var fromPath = FindOnPath("agy", [".exe", ".cmd", ".bat"]);
@@ -194,6 +195,25 @@ public static class ExecutableLocator
 
         var localAgy = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "agy", "bin", "agy.exe");
         return File.Exists(localAgy) ? localAgy : null;
+    }
+
+    public static bool IsAntigravityDesktopAppInstalled()
+    {
+        var localPrograms = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "Programs",
+            "antigravity",
+            "Antigravity.exe");
+        if (File.Exists(localPrograms))
+        {
+            return true;
+        }
+
+        var programFiles = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            "Antigravity",
+            "Antigravity.exe");
+        return File.Exists(programFiles);
     }
 
     public static string? FindClaudeExecutable(string? overridePath = null)

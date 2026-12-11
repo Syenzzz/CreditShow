@@ -92,6 +92,7 @@ public partial class MainWindow : Window
     private bool _isHovered;
     private bool _renderHooked;
     private bool _snapImpactPlayed;
+    private DispatcherTimer? _copyAgyResetTimer;
     private long _lastRenderTicks;
     private TimeSpan _lastRenderingTime = TimeSpan.MinValue;
     private nint _hwnd;
@@ -201,6 +202,7 @@ public partial class MainWindow : Window
         Loaded += (_, _) => ApplyResolvedPlacement(animate: false);
         Closed += (_, _) =>
         {
+            ResetCopyAgyInstallFeedback();
             StopRenderLoop();
             _viewModel.Discs.CollectionChanged -= Discs_CollectionChanged;
             _viewModel.PropertyChanged -= ViewModel_PropertyChanged;
@@ -2082,6 +2084,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        ResetCopyAgyInstallFeedback();
         _lastPopupTargetCenter = null;
         DetailPopup.PlacementTarget = null;
         _viewModel.SelectDetail(null);
@@ -2618,6 +2621,57 @@ public partial class MainWindow : Window
         catch (System.ComponentModel.Win32Exception)
         {
             System.Windows.MessageBox.Show("无法打开 Claude 用量页。", "CreditShow", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private void CopyAgyInstallCommand_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            System.Windows.Clipboard.SetText(CreditShow.Core.Providers.AntigravityProvider.WindowsInstallCommand);
+            CopyAgyInstallText.Text = "已复制";
+            _copyAgyResetTimer ??= CreateCopyAgyResetTimer();
+            _copyAgyResetTimer.Stop();
+            _copyAgyResetTimer.Start();
+        }
+        catch (ExternalException)
+        {
+            System.Windows.MessageBox.Show(
+                $"无法写入剪贴板，请手动复制：\n{CreditShow.Core.Providers.AntigravityProvider.WindowsInstallCommand}",
+                "CreditShow",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+    }
+
+    private void OpenAgyInstallDocs_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            using var browser = Process.Start(new ProcessStartInfo(CreditShow.Core.Providers.AntigravityProvider.OfficialInstallDocsUrl)
+            {
+                UseShellExecute = true
+            });
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            System.Windows.MessageBox.Show("无法打开 Antigravity CLI 安装说明。", "CreditShow", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
+    private DispatcherTimer CreateCopyAgyResetTimer()
+    {
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(1800) };
+        timer.Tick += (_, _) => ResetCopyAgyInstallFeedback();
+        return timer;
+    }
+
+    private void ResetCopyAgyInstallFeedback()
+    {
+        _copyAgyResetTimer?.Stop();
+        if (CopyAgyInstallText is not null)
+        {
+            CopyAgyInstallText.Text = "复制安装命令";
         }
     }
 

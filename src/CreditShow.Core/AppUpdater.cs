@@ -17,6 +17,20 @@ public enum UpdateCheckStatus
     Failed
 }
 
+public sealed record UpdateAssetInfo(
+    string DownloadUrl,
+    string Name,
+    long? SizeBytes,
+    string? ExpectedSha256,
+    string CompatibilityKey);
+
+public sealed record ResolvedUpdatePackage(
+    string? DownloadUrl,
+    string? AssetName,
+    long? SizeBytes,
+    string? ExpectedSha256,
+    bool IsIncremental);
+
 public sealed record ReleaseUpdateInfo(
     string TagName,
     string Version,
@@ -27,7 +41,9 @@ public sealed record ReleaseUpdateInfo(
     string? AssetName,
     long? AssetSizeBytes,
     string? ExpectedSha256,
-    DateTimeOffset? PublishedAtUtc);
+    DateTimeOffset? PublishedAtUtc,
+    UpdateAssetInfo? SelfContainedPatch = null,
+    UpdateAssetInfo? FrameworkDependentPackage = null);
 
 public sealed record UpdateCheckResult(
     UpdateCheckStatus Status,
@@ -38,7 +54,8 @@ public sealed record UpdateCheckResult(
 public sealed record UpdateDownloadProgress(
     long BytesReceived,
     long? TotalBytes,
-    string Stage)
+    string Stage,
+    double? BytesPerSecond = null)
 {
     public double? Fraction => TotalBytes is > 0 ? Math.Clamp((double)BytesReceived / TotalBytes.Value, 0.0, 1.0) : null;
 }
@@ -175,6 +192,11 @@ public sealed partial class AppUpdater
     public const string LatestReleaseManifestUrl = $"https://github.com/{RepositoryOwner}/{RepositoryName}/releases/latest/download/latest.json";
     public const string LatestReleaseWebUrl = $"https://github.com/{RepositoryOwner}/{RepositoryName}/releases/latest";
 
+    private const int DownloadBufferBytes = 256 * 1024;
+    private const long ParallelDownloadThresholdBytes = 2L * 1024 * 1024;
+    private const int ParallelDownloadSegments = 4;
+    private const double ProgressReportIntervalMs = 80.0;
+
     [GeneratedRegex(@"<li\b[^>]*>.*?</li>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.CultureInvariant)]
     private static partial Regex ListItemRegex();
 
@@ -256,14 +278,20 @@ public sealed partial class AppUpdater
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+
+            // Prefer the static release manifest first: avoids the GitHub REST API rate limit and carries patch metadata.
+            if (await TryCheckViaManifestAsync(parsedCurrent, timeoutCts.Token, cancellationToken).ConfigureAwait(false) is { } manifestResult)
+            {
+                return manifestResult;
+            }
+
             using var request = new HttpRequestMessage(HttpMethod.Get, _apiUrl);
             request.Headers.TryAddWithoutValidation("X-GitHub-Api-Version", "2022-11-28");
-            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token).ConfigureAwait(false);
 
             if (response.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests)
             {
-                return await TryCheckViaManifestAsync(parsedCurrent, timeoutCts.Token, cancellationToken)
-                    ?? await CheckViaWebRedirectFallbackAsync(parsedCurrent, timeoutCts.Token, cancellationToken);
+                return await CheckViaWebRedirectFallbackAsync(parsedCurrent, timeoutCts.Token, cancellationToken).ConfigureAwait(false);
             }
 
             if (response.StatusCode == HttpStatusCode.NotFound)
@@ -472,7 +500,9 @@ public sealed partial class AppUpdater
                 }
 
                 var name = Uri.UnescapeDataString(relativeSegment);
-                if (name.Contains('/') || name.Contains('\\') || !name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                if (name.Contains('/') || name.Contains('\\')
+                    || !name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                    || name.StartsWith("patch-", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -551,6 +581,8 @@ public sealed partial class AppUpdater
         }
 
         var (downloadUrl, assetName, assetSize, sha256) = SelectBestWindowsZipAsset(root);
+        var selfContainedPatch = ParseOptionalPackage(root, "patch_package", "runtime_signature");
+        var frameworkPackage = ParseOptionalPackage(root, "framework_package", "tfm");
 
         return new ReleaseUpdateInfo(
             TagName: tagName,
@@ -562,7 +594,179 @@ public sealed partial class AppUpdater
             AssetName: assetName,
             AssetSizeBytes: assetSize,
             ExpectedSha256: sha256,
-            PublishedAtUtc: publishedAt);
+            PublishedAtUtc: publishedAt,
+            SelfContainedPatch: selfContainedPatch,
+            FrameworkDependentPackage: frameworkPackage);
+    }
+
+    public static ResolvedUpdatePackage ResolvePackageForDirectory(ReleaseUpdateInfo release, string? targetDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(targetDirectory) && Directory.Exists(targetDirectory))
+        {
+            if (release.SelfContainedPatch is { } patch)
+            {
+                var localSig = ReadSelfContainedRuntimeSignature(targetDirectory);
+                if (!string.IsNullOrWhiteSpace(localSig)
+                    && string.Equals(localSig, patch.CompatibilityKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new ResolvedUpdatePackage(patch.DownloadUrl, patch.Name, patch.SizeBytes, patch.ExpectedSha256, IsIncremental: true);
+                }
+            }
+
+            if (release.FrameworkDependentPackage is { } frameworkPkg)
+            {
+                var localTfm = ReadFrameworkDependentTfm(targetDirectory);
+                if (!string.IsNullOrWhiteSpace(localTfm)
+                    && string.Equals(localTfm, frameworkPkg.CompatibilityKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    return new ResolvedUpdatePackage(frameworkPkg.DownloadUrl, frameworkPkg.Name, frameworkPkg.SizeBytes, frameworkPkg.ExpectedSha256, IsIncremental: true);
+                }
+            }
+        }
+
+        return new ResolvedUpdatePackage(release.DownloadUrl, release.AssetName, release.AssetSizeBytes, release.ExpectedSha256, IsIncremental: false);
+    }
+
+    internal static string? ReadSelfContainedRuntimeSignature(string directory)
+    {
+        if (!File.Exists(Path.Combine(directory, "coreclr.dll")))
+        {
+            return null;
+        }
+
+        var appSig = ReadIncludedFrameworksSignature(Path.Combine(directory, "CreditShow.runtimeconfig.json"));
+        var bridgeSig = ReadIncludedFrameworksSignature(Path.Combine(directory, "CreditShow.StatusLineBridge.runtimeconfig.json"));
+        return appSig is not null && bridgeSig is not null
+            ? $"CreditShow:{appSig}|Bridge:{bridgeSig}"
+            : null;
+    }
+
+    internal static string? ReadFrameworkDependentTfm(string directory)
+    {
+        if (File.Exists(Path.Combine(directory, "coreclr.dll")))
+        {
+            return null;
+        }
+
+        var appTfm = ReadNonSelfContainedTfm(Path.Combine(directory, "CreditShow.runtimeconfig.json"));
+        var bridgeTfm = ReadNonSelfContainedTfm(Path.Combine(directory, "CreditShow.StatusLineBridge.runtimeconfig.json"));
+        return appTfm is not null && string.Equals(appTfm, bridgeTfm, StringComparison.OrdinalIgnoreCase)
+            ? appTfm
+            : null;
+    }
+
+    private static string? ReadIncludedFrameworksSignature(string runtimeConfigPath)
+    {
+        if (!File.Exists(runtimeConfigPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var stream = File.OpenRead(runtimeConfigPath);
+            using var doc = JsonDocument.Parse(stream);
+            if (!doc.RootElement.TryGetProperty("runtimeOptions", out var options)
+                || !options.TryGetProperty("includedFrameworks", out var frameworks)
+                || frameworks.ValueKind != JsonValueKind.Array)
+            {
+                return null;
+            }
+
+            var pairs = new List<(string Name, string Version)>();
+            foreach (var entry in frameworks.EnumerateArray())
+            {
+                var name = TryGetString(entry, "name")?.Trim();
+                var version = TryGetString(entry, "version")?.Trim();
+                if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(version))
+                {
+                    pairs.Add((name, version));
+                }
+            }
+
+            if (pairs.Count == 0)
+            {
+                return null;
+            }
+
+            pairs.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+            return string.Join(';', pairs.Select(p => $"{p.Name}={p.Version}"));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static string? ReadNonSelfContainedTfm(string runtimeConfigPath)
+    {
+        if (!File.Exists(runtimeConfigPath))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var stream = File.OpenRead(runtimeConfigPath);
+            using var doc = JsonDocument.Parse(stream);
+            if (!doc.RootElement.TryGetProperty("runtimeOptions", out var options)
+                || options.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (options.TryGetProperty("includedFrameworks", out _))
+            {
+                return null;
+            }
+
+            var hasFrameworkRef = options.TryGetProperty("framework", out _) || options.TryGetProperty("frameworks", out _);
+            var tfm = TryGetString(options, "tfm")?.Trim();
+            return hasFrameworkRef && !string.IsNullOrWhiteSpace(tfm) ? tfm : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static UpdateAssetInfo? ParseOptionalPackage(JsonElement root, string propertyName, string compatibilityProperty)
+    {
+        if (!root.TryGetProperty(propertyName, out var pkg) || pkg.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var name = TryGetString(pkg, "name")?.Trim();
+        var url = TryGetString(pkg, "browser_download_url")?.Trim();
+        var compatibilityKey = TryGetString(pkg, compatibilityProperty)?.Trim();
+        if (string.IsNullOrWhiteSpace(name)
+            || string.IsNullOrWhiteSpace(url)
+            || string.IsNullOrWhiteSpace(compatibilityKey)
+            || !name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+            || !Uri.TryCreate(url, UriKind.Absolute, out var uri)
+            || !uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        long? size = pkg.TryGetProperty("size", out var sizeProp) && sizeProp.TryGetInt64(out var parsedSize) && parsedSize > 0
+            ? parsedSize
+            : null;
+        return new UpdateAssetInfo(url, name, size, ParseSha256Digest(TryGetString(pkg, "digest")), compatibilityKey);
+    }
+
+    private static string? ParseSha256Digest(string? raw)
+    {
+        var digest = raw?.Trim();
+        if (!string.IsNullOrWhiteSpace(digest)
+            && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+        {
+            var hex = digest["sha256:".Length..].Trim();
+            return string.IsNullOrWhiteSpace(hex) ? null : hex;
+        }
+
+        return null;
     }
 
     private static (string? Url, string? Name, long? Size, string? Sha256) SelectBestWindowsZipAsset(JsonElement root)
@@ -588,7 +792,8 @@ public sealed partial class AppUpdater
                 continue;
             }
 
-            if (!name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+            if (!name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("patch-", StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -606,13 +811,7 @@ public sealed partial class AppUpdater
                 long? size = asset.TryGetProperty("size", out var sizeProp) && sizeProp.TryGetInt64(out var parsedSize)
                     ? parsedSize
                     : null;
-                var digest = TryGetString(asset, "digest")?.Trim();
-                string? sha256 = null;
-                if (!string.IsNullOrWhiteSpace(digest)
-                    && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
-                {
-                    sha256 = digest["sha256:".Length..].Trim();
-                }
+                var sha256 = ParseSha256Digest(TryGetString(asset, "digest"));
 
                 best = (url, name, size, sha256, score);
             }
@@ -640,14 +839,15 @@ public sealed partial class AppUpdater
         IProgress<UpdateDownloadProgress>? progress = null,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(release.DownloadUrl)
-            || !Uri.TryCreate(release.DownloadUrl, UriKind.Absolute, out var downloadUri)
+        var normalizedTarget = Path.GetFullPath(targetDirectory);
+        var package = ResolvePackageForDirectory(release, normalizedTarget);
+        if (string.IsNullOrWhiteSpace(package.DownloadUrl)
+            || !Uri.TryCreate(package.DownloadUrl, UriKind.Absolute, out var downloadUri)
             || !downloadUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidOperationException("当前发布版本未包含可自动下载的 Windows 压缩包，请打开发布页手动下载。");
         }
 
-        var normalizedTarget = Path.GetFullPath(targetDirectory);
         EnsureDirectoryWritable(normalizedTarget);
 
         var safeTag = SanitizePathSegment(release.TagName);
@@ -660,33 +860,14 @@ public sealed partial class AppUpdater
 
         try
         {
-            progress?.Report(new UpdateDownloadProgress(0, release.AssetSizeBytes, "正在连接下载服务器…"));
+            progress?.Report(new UpdateDownloadProgress(0, package.SizeBytes, "正在连接下载服务器…"));
+            await DownloadFileAsync(downloadUri, tempZipPath, package.SizeBytes, progress, cancellationToken).ConfigureAwait(false);
 
-            using (var request = new HttpRequestMessage(HttpMethod.Get, downloadUri))
-            using (var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
-            {
-                response.EnsureSuccessStatusCode();
-                var totalBytes = response.Content.Headers.ContentLength ?? release.AssetSizeBytes;
-                await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
-                await using (var output = new FileStream(tempZipPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
-                {
-                    var buffer = new byte[81920];
-                    long received = 0;
-                    int read;
-                    while ((read = await input.ReadAsync(buffer, cancellationToken)) > 0)
-                    {
-                        await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-                        received += read;
-                        progress?.Report(new UpdateDownloadProgress(received, totalBytes, "正在下载更新包…"));
-                    }
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(release.ExpectedSha256))
+            if (!string.IsNullOrWhiteSpace(package.ExpectedSha256))
             {
                 progress?.Report(new UpdateDownloadProgress(1, 1, "正在校验文件完整性…"));
                 var actualHash = ComputeFileSha256Hex(tempZipPath);
-                if (!actualHash.Equals(release.ExpectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
+                if (!actualHash.Equals(package.ExpectedSha256.Trim(), StringComparison.OrdinalIgnoreCase))
                 {
                     throw new InvalidDataException("更新包校验失败（SHA-256 不匹配），请重试或从发布页手动下载。");
                 }
@@ -919,6 +1100,265 @@ if (-not [string]::IsNullOrWhiteSpace($CleanupDir) -and (Test-Path -LiteralPath 
 
         // Write UTF-8 with BOM so Windows PowerShell 5.1 decodes non-ASCII paths accurately.
         File.WriteAllText(scriptPath, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
+    }
+
+    private async Task DownloadFileAsync(
+        Uri downloadUri,
+        string destinationPath,
+        long? expectedSize,
+        IProgress<UpdateDownloadProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        if (expectedSize is null or >= ParallelDownloadThresholdBytes)
+        {
+            var probe = await TryProbeRangeSupportAsync(downloadUri, cancellationToken).ConfigureAwait(false);
+            if (probe is { SupportsRanges: true, ContentLength: >= ParallelDownloadThresholdBytes } info
+                && await TryDownloadParallelAsync(info.ResolvedUri, destinationPath, info.ContentLength, info.ETag, progress, cancellationToken).ConfigureAwait(false))
+            {
+                return;
+            }
+        }
+
+        await DownloadSingleStreamAsync(downloadUri, destinationPath, expectedSize, progress, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<(Uri ResolvedUri, long ContentLength, bool SupportsRanges, EntityTagHeaderValue? ETag)?> TryProbeRangeSupportAsync(
+        Uri downloadUri,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Head, downloadUri);
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                return null;
+            }
+
+            var resolvedUri = response.RequestMessage?.RequestUri ?? downloadUri;
+            if (!resolvedUri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            var length = response.Content.Headers.ContentLength;
+            if (length is not > 0)
+            {
+                return null;
+            }
+
+            var supportsRanges = response.Headers.AcceptRanges.Any(v => v.Equals("bytes", StringComparison.OrdinalIgnoreCase));
+            var etag = response.Headers.ETag is { IsWeak: false } strongTag ? strongTag : null;
+            return (resolvedUri, length.Value, supportsRanges, etag);
+        }
+        catch (HttpRequestException)
+        {
+            return null;
+        }
+    }
+
+    private async Task<bool> TryDownloadParallelAsync(
+        Uri resolvedUri,
+        string destinationPath,
+        long totalBytes,
+        EntityTagHeaderValue? etag,
+        IProgress<UpdateDownloadProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        using var segmentCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var throttle = new DownloadProgressThrottle(progress);
+        var received = new long[1];
+        var rangeUnsupported = new int[1];
+        var chunkSize = totalBytes / ParallelDownloadSegments;
+
+        try
+        {
+            using var handle = File.OpenHandle(
+                destinationPath,
+                FileMode.Create,
+                FileAccess.Write,
+                FileShare.None,
+                FileOptions.Asynchronous | FileOptions.RandomAccess,
+                preallocationSize: totalBytes);
+            RandomAccess.SetLength(handle, totalBytes);
+
+            var tasks = new Task[ParallelDownloadSegments];
+            for (var i = 0; i < ParallelDownloadSegments; i++)
+            {
+                var start = i * chunkSize;
+                var end = i == ParallelDownloadSegments - 1 ? totalBytes - 1 : start + chunkSize - 1;
+                tasks[i] = DownloadSegmentAsync(resolvedUri, handle, start, end, totalBytes, etag, received, rangeUnsupported, throttle, segmentCts);
+            }
+
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+            throttle.Report(totalBytes, totalBytes, "正在下载更新包…", force: true);
+            return true;
+        }
+        catch when (Volatile.Read(ref rangeUnsupported[0]) != 0 && !cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
+    private async Task DownloadSegmentAsync(
+        Uri resolvedUri,
+        Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+        long start,
+        long end,
+        long totalBytes,
+        EntityTagHeaderValue? etag,
+        long[] received,
+        int[] rangeUnsupported,
+        DownloadProgressThrottle throttle,
+        CancellationTokenSource segmentCts)
+    {
+        var ct = segmentCts.Token;
+        void FailRangeUnsupported()
+        {
+            Volatile.Write(ref rangeUnsupported[0], 1);
+            throw new RangeUnsupportedException();
+        }
+
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, resolvedUri);
+            request.Headers.Range = new RangeHeaderValue(start, end);
+            if (etag is not null)
+            {
+                request.Headers.IfMatch.Add(etag);
+            }
+
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if (response.StatusCode is HttpStatusCode.OK or HttpStatusCode.RequestedRangeNotSatisfiable)
+            {
+                FailRangeUnsupported();
+            }
+
+            if (response.StatusCode != HttpStatusCode.PartialContent)
+            {
+                response.EnsureSuccessStatusCode();
+                FailRangeUnsupported();
+            }
+
+            if (response.Content.Headers.ContentRange is { } range && (range.From != start || range.To != end))
+            {
+                FailRangeUnsupported();
+            }
+
+            await using var input = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+            var buffer = new byte[DownloadBufferBytes];
+            var writeOffset = start;
+            var remaining = end - start + 1;
+            int read;
+            while ((read = await input.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+            {
+                if (read > remaining)
+                {
+                    throw new IOException("下载分片长度超出预期。");
+                }
+
+                await RandomAccess.WriteAsync(handle, buffer.AsMemory(0, read), writeOffset, ct).ConfigureAwait(false);
+                writeOffset += read;
+                remaining -= read;
+                var currentTotal = Interlocked.Add(ref received[0], read);
+                throttle.Report(currentTotal, totalBytes, "正在下载更新包…");
+            }
+
+            if (remaining != 0)
+            {
+                throw new IOException("下载分片提前结束。");
+            }
+        }
+        catch
+        {
+            segmentCts.Cancel();
+            throw;
+        }
+    }
+
+    private async Task DownloadSingleStreamAsync(
+        Uri downloadUri,
+        string destinationPath,
+        long? expectedSize,
+        IProgress<UpdateDownloadProgress>? progress,
+        CancellationToken cancellationToken)
+    {
+        var throttle = new DownloadProgressThrottle(progress);
+        using var request = new HttpRequestMessage(HttpMethod.Get, downloadUri);
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        var totalBytes = response.Content.Headers.ContentLength ?? expectedSize;
+        await using var input = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        await using var output = new FileStream(destinationPath, FileMode.Create, FileAccess.Write, FileShare.None, DownloadBufferBytes, useAsync: true);
+        var buffer = new byte[DownloadBufferBytes];
+        long received = 0;
+        int read;
+        while ((read = await input.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+        {
+            await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+            received += read;
+            throttle.Report(received, totalBytes, "正在下载更新包…");
+        }
+
+        throttle.Report(received, totalBytes, "正在下载更新包…", force: true);
+    }
+
+    private sealed class RangeUnsupportedException : Exception;
+
+    private sealed class DownloadProgressThrottle(IProgress<UpdateDownloadProgress>? progress)
+    {
+        private readonly object _gate = new();
+        private readonly long _startTicks = Stopwatch.GetTimestamp();
+        private long _lastReportTicks;
+        private long _lastReportBytes;
+        private double _smoothedBytesPerSecond;
+
+        public void Report(long received, long? totalBytes, string stage, bool force = false)
+        {
+            if (progress is null)
+            {
+                return;
+            }
+
+            double? speed = null;
+            var shouldEmit = false;
+            lock (_gate)
+            {
+                var now = Stopwatch.GetTimestamp();
+                var freq = (double)Stopwatch.Frequency;
+                var sinceLastMs = _lastReportTicks == 0 ? double.PositiveInfinity : (now - _lastReportTicks) * 1000.0 / freq;
+                if (force || sinceLastMs >= ProgressReportIntervalMs)
+                {
+                    var totalSeconds = (now - _startTicks) / freq;
+                    if (_lastReportTicks > 0 && sinceLastMs > 0)
+                    {
+                        var deltaBytes = Math.Max(0L, received - _lastReportBytes);
+                        var instantRate = deltaBytes / (sinceLastMs / 1000.0);
+                        _smoothedBytesPerSecond = _smoothedBytesPerSecond <= 0
+                            ? instantRate
+                            : (0.35 * instantRate + 0.65 * _smoothedBytesPerSecond);
+                    }
+                    else if (totalSeconds >= 0.15)
+                    {
+                        _smoothedBytesPerSecond = received / totalSeconds;
+                    }
+
+                    if (_smoothedBytesPerSecond >= 1.0)
+                    {
+                        speed = _smoothedBytesPerSecond;
+                    }
+
+                    _lastReportTicks = now;
+                    _lastReportBytes = received;
+                    shouldEmit = true;
+                }
+            }
+
+            if (shouldEmit)
+            {
+                progress.Report(new UpdateDownloadProgress(received, totalBytes, stage, speed));
+            }
+        }
     }
 
     private static string SanitizePathSegment(string value)

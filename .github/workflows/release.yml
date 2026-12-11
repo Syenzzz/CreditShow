@@ -42,12 +42,54 @@ jobs:
           $ver = "${{ steps.meta.outputs.version }}"
           $repo = "${{ github.repository }}"
           $stage = "dist/CreditShow-$tag-win-x64"
+          $fxStage = "dist/CreditShow-$tag-win-x64-framework"
+          $patchStage = "dist/patch-$tag-x64"
           $zipName = "CreditShow-$tag-win-x64.zip"
+          $fxZipName = "CreditShow-$tag-win-x64-framework.zip"
+          $patchZipName = "patch-$tag-x64.zip"
           $zipPath = "dist/$zipName"
-          dotnet publish src/CreditShow/CreditShow.csproj -c Release -r win-x64 --self-contained true -p:Version=$ver -p:DebugType=None -p:DebugSymbols=false -o $stage
+          $fxZipPath = "dist/$fxZipName"
+          $patchZipPath = "dist/$patchZipName"
+
+          dotnet publish src/CreditShow/CreditShow.csproj -c Release -r win-x64 --self-contained true -p:Version=$ver -p:DebugType=None -p:DebugSymbols=false -p:SatelliteResourceLanguages=zh-Hans%3Ben -o $stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet publish src/CreditShow/CreditShow.csproj -c Release -r win-x64 --self-contained false -p:Version=$ver -p:DebugType=None -p:DebugSymbols=false -o $fxStage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if (Test-Path -LiteralPath $patchStage) { Remove-Item -LiteralPath $patchStage -Recurse -Force }
+          New-Item -ItemType Directory -Path $patchStage | Out-Null
+          Get-ChildItem -Path $fxStage -File -Recurse | ForEach-Object {
+            $rel = [System.IO.Path]::GetRelativePath($fxStage, $_.FullName)
+            $srcFile = Join-Path $stage $rel
+            if (-not (Test-Path -LiteralPath $srcFile)) {
+              throw "Missing expected file in self-contained publish output: $rel"
+            }
+            $destFile = Join-Path $patchStage $rel
+            New-Item -ItemType Directory -Path (Split-Path $destFile -Parent) -Force | Out-Null
+            Copy-Item -LiteralPath $srcFile -Destination $destFile -Force
+          }
+
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+          Compress-Archive -Path "$fxStage/*" -DestinationPath $fxZipPath -Force
+          Compress-Archive -Path "$patchStage/*" -DestinationPath $patchZipPath -Force
+
+          function Get-IncludedFrameworksSignature([string]$path) {
+            $json = Get-Content -LiteralPath $path -Raw -Encoding utf8 | ConvertFrom-Json
+            $items = @($json.runtimeOptions.includedFrameworks | Sort-Object { $_.name.ToLowerInvariant() } | ForEach-Object { "$($_.name)=$($_.version)" })
+            if ($items.Count -eq 0) { throw "No includedFrameworks found in $path" }
+            return ($items -join ';')
+          }
+
+          $runtimeSig = "CreditShow:$(Get-IncludedFrameworksSignature (Join-Path $stage 'CreditShow.runtimeconfig.json'))|Bridge:$(Get-IncludedFrameworksSignature (Join-Path $stage 'CreditShow.StatusLineBridge.runtimeconfig.json'))"
+          $fxTfm = (Get-Content -LiteralPath (Join-Path $fxStage 'CreditShow.runtimeconfig.json') -Raw -Encoding utf8 | ConvertFrom-Json).runtimeOptions.tfm
+
           $sha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $size = (Get-Item -Path $zipPath).Length
+          $fxSha256 = (Get-FileHash -Path $fxZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $fxSize = (Get-Item -Path $fxZipPath).Length
+          $patchSha256 = (Get-FileHash -Path $patchZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $patchSize = (Get-Item -Path $patchZipPath).Length
+
           $notes = ""
           try {
             $generated = gh api "repos/$repo/releases/generate-notes" -f "tag_name=$tag" --jq '.body' 2>$null
@@ -58,14 +100,28 @@ jobs:
             $notes = ""
           }
           $manifest = [ordered]@{
-            tag_name     = $tag
-            name         = "CreditShow $tag"
-            body         = $notes
-            html_url     = "https://github.com/$repo/releases/tag/$tag"
-            draft        = $false
-            prerelease   = ($ver -match '-')
-            published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            assets       = @(
+            tag_name          = $tag
+            name              = "CreditShow $tag"
+            body              = $notes
+            html_url          = "https://github.com/$repo/releases/tag/$tag"
+            draft             = $false
+            prerelease        = ($ver -match '-')
+            published_at      = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            patch_package     = [ordered]@{
+              name                 = $patchZipName
+              size                 = $patchSize
+              digest               = "sha256:$patchSha256"
+              browser_download_url = "https://github.com/$repo/releases/download/$tag/$patchZipName"
+              runtime_signature    = $runtimeSig
+            }
+            framework_package = [ordered]@{
+              name                 = $fxZipName
+              size                 = $fxSize
+              digest               = "sha256:$fxSha256"
+              browser_download_url = "https://github.com/$repo/releases/download/$tag/$fxZipName"
+              tfm                  = $fxTfm
+            }
+            assets            = @(
               [ordered]@{
                 name                 = $zipName
                 size                 = $size
@@ -82,4 +138,6 @@ jobs:
           generate_release_notes: true
           files: |
             dist/CreditShow-${{ steps.meta.outputs.tag }}-win-x64.zip
+            dist/CreditShow-${{ steps.meta.outputs.tag }}-win-x64-framework.zip
+            dist/patch-${{ steps.meta.outputs.tag }}-x64.zip
             dist/latest.json

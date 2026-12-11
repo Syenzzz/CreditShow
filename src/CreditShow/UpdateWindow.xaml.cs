@@ -54,8 +54,10 @@ public partial class UpdateWindow : Window
 
     private void BindRelease(ReleaseUpdateInfo release)
     {
-        var sizeSuffix = release.AssetSizeBytes is > 0
-            ? $" · {FormatBytes(release.AssetSizeBytes.Value)}"
+        var targetDir = string.IsNullOrWhiteSpace(_executablePath) ? null : Path.GetDirectoryName(_executablePath);
+        var package = AppUpdater.ResolvePackageForDirectory(release, targetDir);
+        var sizeSuffix = package.SizeBytes is > 0
+            ? $" · {FormatBytes(package.SizeBytes.Value)}"
             : string.Empty;
 
         TitleText.Text = $"发现新版本 {release.TagName}";
@@ -67,7 +69,7 @@ public partial class UpdateWindow : Window
         ErrorText.Visibility = Visibility.Collapsed;
         ErrorText.Text = string.Empty;
 
-        var canAutoUpdate = !string.IsNullOrWhiteSpace(release.DownloadUrl)
+        var canAutoUpdate = !string.IsNullOrWhiteSpace(package.DownloadUrl)
             && !string.IsNullOrWhiteSpace(_executablePath);
 
         if (canAutoUpdate)
@@ -176,18 +178,22 @@ public partial class UpdateWindow : Window
         var progress = new Progress<UpdateDownloadProgress>(p =>
         {
             ProgressStageText.Text = p.Stage;
+            var speedSuffix = p.BytesPerSecond is >= 1.0
+                ? $" · {FormatBytes((long)Math.Round(p.BytesPerSecond.Value))}/s"
+                : string.Empty;
             if (p.Fraction is { } fraction)
             {
+                var clamped = Math.Clamp(fraction, 0.0, 1.0);
                 var trackWidth = ProgressPanel.ActualWidth > 0 ? ProgressPanel.ActualWidth : 328.0;
-                ProgressFill.Width = Math.Round(trackWidth * fraction, 1);
-                var pct = (int)Math.Round(fraction * 100.0);
+                ProgressFill.Width = Math.Round(trackWidth * clamped, 1);
+                var pct = (int)Math.Round(clamped * 100.0);
                 ProgressPercentText.Text = p.TotalBytes is > 1024
-                    ? $"{pct}% ({FormatBytes(p.BytesReceived)} / {FormatBytes(p.TotalBytes.Value)})"
+                    ? $"{pct}% · {FormatBytes(p.BytesReceived)} / {FormatBytes(p.TotalBytes.Value)}{speedSuffix}"
                     : $"{pct}%";
             }
             else if (p.BytesReceived > 0)
             {
-                ProgressPercentText.Text = FormatBytes(p.BytesReceived);
+                ProgressPercentText.Text = $"{FormatBytes(p.BytesReceived)}{speedSuffix}";
             }
         });
 

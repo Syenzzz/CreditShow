@@ -1325,6 +1325,169 @@ await RunTest("AppUpdater verifies SHA-256, blocks Zip Slip, and prepares clean 
     }
 });
 
+await RunTest("AppUpdater resolves matching self-contained patch or framework package and downloads large packages via ranged segments", async () =>
+{
+    var root = CreateTempDir();
+    try
+    {
+        const string fullManifest = """
+        {
+          "tag_name": "v1.5.0",
+          "name": "CreditShow v1.5.0",
+          "body": "- 增量更新与并发下载",
+          "html_url": "https://github.com/Syenzzz/CreditShow/releases/tag/v1.5.0",
+          "draft": false,
+          "prerelease": false,
+          "patch_package": {
+            "name": "patch-v1.5.0-x64.zip",
+            "size": 307200,
+            "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "browser_download_url": "https://github.com/Syenzzz/CreditShow/releases/download/v1.5.0/patch-v1.5.0-x64.zip",
+            "runtime_signature": "CreditShow:Microsoft.NETCore.App=10.0.13;Microsoft.WindowsDesktop.App=10.0.13|Bridge:Microsoft.NETCore.App=10.0.13"
+          },
+          "framework_package": {
+            "name": "CreditShow-v1.5.0-win-x64-framework.zip",
+            "size": 296960,
+            "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "browser_download_url": "https://github.com/Syenzzz/CreditShow/releases/download/v1.5.0/CreditShow-v1.5.0-win-x64-framework.zip",
+            "tfm": "net10.0"
+          },
+          "assets": [
+            {
+              "name": "patch-v1.5.0-x64.zip",
+              "size": 307200,
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "browser_download_url": "https://github.com/Syenzzz/CreditShow/releases/download/v1.5.0/patch-v1.5.0-x64.zip"
+            },
+            {
+              "name": "CreditShow-v1.5.0-win-x64.zip",
+              "size": 52428800,
+              "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+              "browser_download_url": "https://github.com/Syenzzz/CreditShow/releases/download/v1.5.0/CreditShow-v1.5.0-win-x64.zip"
+            }
+          ]
+        }
+        """;
+
+        using var doc = JsonDocument.Parse(fullManifest);
+        var release = AppUpdater.ParseLatestReleaseJson(doc.RootElement)!;
+        AssertEqual("CreditShow-v1.5.0-win-x64.zip", release.AssetName, "full release asset ignores patch-* zip");
+
+        var scMatch = Path.Combine(root, "sc-match");
+        Directory.CreateDirectory(scMatch);
+        File.WriteAllText(Path.Combine(scMatch, "coreclr.dll"), "");
+        File.WriteAllText(Path.Combine(scMatch, "CreditShow.runtimeconfig.json"), """{"runtimeOptions":{"tfm":"net10.0","includedFrameworks":[{"name":"Microsoft.WindowsDesktop.App","version":"10.0.13"},{"name":"Microsoft.NETCore.App","version":"10.0.13"}]}}""");
+        File.WriteAllText(Path.Combine(scMatch, "CreditShow.StatusLineBridge.runtimeconfig.json"), """{"runtimeOptions":{"tfm":"net10.0","includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.13"}]}}""");
+        var pickedPatch = AppUpdater.ResolvePackageForDirectory(release, scMatch);
+        Assert(pickedPatch.IsIncremental, "matching self-contained runtime picks patch");
+        AssertEqual("patch-v1.5.0-x64.zip", pickedPatch.AssetName, "matching patch name");
+
+        var scMismatch = Path.Combine(root, "sc-mismatch");
+        Directory.CreateDirectory(scMismatch);
+        File.WriteAllText(Path.Combine(scMismatch, "coreclr.dll"), "");
+        File.WriteAllText(Path.Combine(scMismatch, "CreditShow.runtimeconfig.json"), """{"runtimeOptions":{"tfm":"net10.0","includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.12"},{"name":"Microsoft.WindowsDesktop.App","version":"10.0.12"}]}}""");
+        File.WriteAllText(Path.Combine(scMismatch, "CreditShow.StatusLineBridge.runtimeconfig.json"), """{"runtimeOptions":{"tfm":"net10.0","includedFrameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.12"}]}}""");
+        var pickedFull = AppUpdater.ResolvePackageForDirectory(release, scMismatch);
+        Assert(!pickedFull.IsIncremental, "mismatched runtime falls back to full package");
+        AssertEqual("CreditShow-v1.5.0-win-x64.zip", pickedFull.AssetName, "mismatched full name");
+
+        var fxMatch = Path.Combine(root, "fx-match");
+        Directory.CreateDirectory(fxMatch);
+        File.WriteAllText(Path.Combine(fxMatch, "CreditShow.runtimeconfig.json"), """{"runtimeOptions":{"tfm":"net10.0","frameworks":[{"name":"Microsoft.NETCore.App","version":"10.0.0"}]}}""");
+        File.WriteAllText(Path.Combine(fxMatch, "CreditShow.StatusLineBridge.runtimeconfig.json"), """{"runtimeOptions":{"tfm":"net10.0","framework":{"name":"Microsoft.NETCore.App","version":"10.0.0"}}}""");
+        var pickedFx = AppUpdater.ResolvePackageForDirectory(release, fxMatch);
+        Assert(pickedFx.IsIncremental, "framework-dependent install picks framework package");
+        AssertEqual("CreditShow-v1.5.0-win-x64-framework.zip", pickedFx.AssetName, "framework package name");
+
+        // Build a >2 MB uncompressed zip payload to exercise 4-way HTTP Range download and SHA-256 verification.
+        var bigPayload = new byte[2_400_000];
+        new Random(42).NextBytes(bigPayload);
+        byte[] bigZipBytes;
+        using (var ms = new MemoryStream())
+        {
+            using (var archive = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                var exeEntry = archive.CreateEntry("CreditShow.exe", CompressionLevel.NoCompression);
+                using var s = exeEntry.Open();
+                s.Write(bigPayload, 0, bigPayload.Length);
+            }
+            bigZipBytes = ms.ToArray();
+        }
+        var bigSha = Convert.ToHexString(SHA256.HashData(bigZipBytes)).ToLowerInvariant();
+
+        var rangedRequests = 0;
+        var headRequests = 0;
+        using var rangedClient = new HttpClient(new StubHttpHandler(req =>
+        {
+            if (req.Method == HttpMethod.Head)
+            {
+                Interlocked.Increment(ref headRequests);
+                var head = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent([])
+                };
+                head.Content.Headers.ContentLength = bigZipBytes.Length;
+                head.Headers.AcceptRanges.Add("bytes");
+                head.Headers.ETag = new System.Net.Http.Headers.EntityTagHeaderValue("\"zip-v150\"");
+                return head;
+            }
+
+            if (req.Headers.Range?.Ranges.FirstOrDefault() is { From: { } from, To: { } to })
+            {
+                Interlocked.Increment(ref rangedRequests);
+                AssertEqual("\"zip-v150\"", req.Headers.IfMatch.FirstOrDefault()?.Tag, "ranged request includes strong ETag If-Match");
+                var slice = bigZipBytes.AsSpan((int)from, (int)(to - from + 1)).ToArray();
+                var partial = new HttpResponseMessage(HttpStatusCode.PartialContent)
+                {
+                    Content = new ByteArrayContent(slice)
+                };
+                partial.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(from, to, bigZipBytes.Length);
+                return partial;
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bigZipBytes) };
+        }));
+
+        var rangedRelease = new ReleaseUpdateInfo(
+            "v1.5.0", "1.5.0", "v1.5.0", "", "https://github.com/Syenzzz/CreditShow/releases/tag/v1.5.0",
+            "https://github.com/Syenzzz/CreditShow/releases/download/v1.5.0/CreditShow-v1.5.0-win-x64.zip",
+            "CreditShow-v1.5.0-win-x64.zip", bigZipBytes.Length, bigSha, null);
+        var preparedRanged = await new AppUpdater(rangedClient).DownloadAndPrepareUpdateAsync(
+            rangedRelease, Path.Combine(root, "upd-ranged"), scMismatch);
+        AssertEqual(1, headRequests, "HEAD probe issued once");
+        AssertEqual(4, rangedRequests, "4 parallel HTTP Range segments requested");
+        Assert(File.ReadAllBytes(Path.Combine(preparedRanged.StagingDirectory, "CreditShow.exe")).AsSpan().SequenceEqual(bigPayload), "reconstructed payload matches byte for byte");
+
+        // Server that advertises Accept-Ranges on HEAD but ignores Range (returns 200) falls back cleanly to single stream.
+        var fullGets = 0;
+        using var singleFallbackClient = new HttpClient(new StubHttpHandler(req =>
+        {
+            if (req.Method == HttpMethod.Head)
+            {
+                var head = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([]) };
+                head.Content.Headers.ContentLength = bigZipBytes.Length;
+                head.Headers.AcceptRanges.Add("bytes");
+                return head;
+            }
+
+            if (req.Headers.Range is null)
+            {
+                Interlocked.Increment(ref fullGets);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(bigZipBytes) };
+        }));
+        var preparedFallback = await new AppUpdater(singleFallbackClient).DownloadAndPrepareUpdateAsync(
+            rangedRelease, Path.Combine(root, "upd-fallback"), scMismatch);
+        AssertEqual(1, fullGets, "falls back cleanly to single full GET when Range returns 200");
+        Assert(File.ReadAllBytes(Path.Combine(preparedFallback.StagingDirectory, "CreditShow.exe")).AsSpan().SequenceEqual(bigPayload), "single-stream fallback payload intact");
+    }
+    finally
+    {
+        try { Directory.Delete(root, recursive: true); } catch { }
+    }
+});
+
 await RunTest("Detail window progress bars mirror ring layer modes, hide count-only indeterminate bars, and render pill fill pixels", async () =>
 {
     await RunOnStaAsync(() =>

@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
@@ -90,15 +92,14 @@ jobs:
           $patchSha256 = (Get-FileHash -Path $patchZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $patchSize = (Get-Item -Path $patchZipPath).Length
 
-          $notes = ""
-          try {
-            $generated = gh api "repos/$repo/releases/generate-notes" -f "tag_name=$tag" --jq '.body' 2>$null
-            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($generated)) {
-              $notes = ($generated -join "`n").Trim()
-            }
-          } catch {
-            $notes = ""
-          }
+          $prevTag = (git describe --tags --abbrev=0 --match 'v*' "${tag}^" 2>$null)
+          if ($LASTEXITCODE -ne 0) { $prevTag = "" }
+          $range = if ([string]::IsNullOrWhiteSpace($prevTag)) { "HEAD" } else { "$prevTag..HEAD" }
+          $subjects = @(git log $range --pretty=format:%s 2>$null)
+          $hasFeat = [bool]($subjects | Where-Object { $_ -match '^feat(\([^)]+\))?!?:' } | Select-Object -First 1)
+          $notes = if ($hasFeat) { "增加了一些功能" } else { "修复了一些bug" }
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          Set-Content -Path "dist/release-notes.txt" -Value $notes -Encoding utf8NoBOM
           $manifest = [ordered]@{
             tag_name          = $tag
             name              = "CreditShow $tag"
@@ -135,7 +136,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: dist/release-notes.txt
+          generate_release_notes: false
           files: |
             dist/CreditShow-${{ steps.meta.outputs.tag }}-win-x64.zip
             dist/CreditShow-${{ steps.meta.outputs.tag }}-win-x64-framework.zip

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build Windows solution
+        shell: pwsh
+        run: dotnet build CreditShow.slnx -c Release
+
+      - name: Run Windows tests
+        shell: pwsh
+        run: dotnet run --project tests/CreditShow.Tests/CreditShow.Tests.csproj -c Release
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run macOS Core tests
+        working-directory: macos
+        run: swift test
+
+      - name: Build and package Universal macOS .app
+        run: bash macos/scripts/package-app.sh --output dist-mac

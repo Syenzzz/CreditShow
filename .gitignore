@@ -4,6 +4,8 @@ obj/
 publish/
 dist/
 --nologo/
+macos/.build/
+.DS_Store
 
 # IDE / Editor
 .vs/

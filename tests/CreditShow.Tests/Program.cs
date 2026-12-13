@@ -2091,6 +2091,35 @@ await RunTest("Antigravity missing CLI guidance differentiates desktop App insta
     }
 });
 
+await RunTest("Windows AppUpdater ignores macOS zip assets and bridge detector recognizes macOS executable names", () =>
+{
+    var macOnlyReleaseJson = """
+    {
+      "tag_name": "v1.1.0",
+      "name": "CreditShow v1.1.0",
+      "body": "macOS release",
+      "html_url": "https://github.com/Syenzzz/CreditShow/releases/tag/v1.1.0",
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "CreditShow-v1.1.0-macos-universal.zip",
+          "size": 3145728,
+          "browser_download_url": "https://github.com/Syenzzz/CreditShow/releases/download/v1.1.0/CreditShow-v1.1.0-macos-universal.zip"
+        }
+      ]
+    }
+    """;
+    using var doc = JsonDocument.Parse(macOnlyReleaseJson);
+    var parsed = AppUpdater.ParseLatestReleaseJson(doc.RootElement);
+    Assert(parsed is not null, "release should parse");
+    Assert(parsed!.DownloadUrl is null, "Windows updater must never select macOS universal zip");
+    Assert(ClaudeStatusLineBridge.IsBridgeCommand("'/Applications/CreditShow.app/Contents/MacOS/CreditShowStatusLineBridge'"), "macOS native bridge recognized");
+    Assert(ClaudeStatusLineBridge.IsBridgeCommand("'/opt/creditshow/CreditShow.StatusLineBridge'"), "unix bridge recognized");
+    AssertEqual("curl -fsSL https://antigravity.google/cli/install.sh | bash", AntigravityProvider.MacOsInstallCommand, "macOS agy install command");
+    return Task.CompletedTask;
+});
+
 Console.WriteLine($"SUMMARY: passed={passed}, failed={failed}");
 return failed == 0 ? 0 : 1;
 

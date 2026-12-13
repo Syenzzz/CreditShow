@@ -508,6 +508,10 @@ public sealed partial class AppUpdater
                 }
 
                 var score = ScoreWindowsZipAsset(name);
+                if (score <= 0)
+                {
+                    continue;
+                }
                 if (score > matchedScore)
                 {
                     matchedUrl = assetUri.GetLeftPart(UriPartial.Path);
@@ -805,6 +809,10 @@ public sealed partial class AppUpdater
             }
 
             var score = ScoreWindowsZipAsset(name);
+            if (score <= 0)
+            {
+                continue;
+            }
 
             if (score > best.Score)
             {
@@ -822,6 +830,14 @@ public sealed partial class AppUpdater
 
     private static int ScoreWindowsZipAsset(string name)
     {
+        if (name.Contains("macos", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("osx", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("darwin", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("linux", StringComparison.OrdinalIgnoreCase))
+        {
+            return -200;
+        }
+
         var score = 0;
         if (name.Contains("win-x64", StringComparison.OrdinalIgnoreCase)) score += 100;
         else if (name.Contains("win", StringComparison.OrdinalIgnoreCase)) score += 50;

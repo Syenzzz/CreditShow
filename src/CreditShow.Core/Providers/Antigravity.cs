@@ -7,6 +7,8 @@ public sealed class AntigravityProvider : IQuotaProvider
 {
     public const string DefaultSource = "agy usage --json";
     public const string WindowsInstallCommand = "irm https://antigravity.google/cli/install.ps1 | iex";
+    public const string MacOsInstallCommand = "curl -fsSL https://antigravity.google/cli/install.sh | bash";
+    public static string CurrentPlatformInstallCommand => OperatingSystem.IsMacOS() ? MacOsInstallCommand : WindowsInstallCommand;
     public const string OfficialInstallDocsUrl = "https://antigravity.google/docs/getting-started?tab=cli#setup";
     private readonly IProcessRunner _processRunner;
     private readonly string? _overrideExecutablePath;

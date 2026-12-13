@@ -31,7 +31,10 @@ public sealed record CreditShowPaths
         var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var claudeConfigDir = NormalizeDirectoryPath(Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR"));
-        DataDirectory = dataDirectory ?? Path.Combine(localAppData, "CreditShow");
+        var defaultDataDir = OperatingSystem.IsMacOS()
+            ? Path.Combine(userProfile, "Library", "Application Support", "CreditShow")
+            : Path.Combine(localAppData, "CreditShow");
+        DataDirectory = dataDirectory ?? defaultDataDir;
         ClaudeSettingsPath = claudeSettingsPath ?? (claudeConfigDir is not null
             ? Path.Combine(claudeConfigDir, "settings.json")
             : Path.Combine(userProfile, ".claude", "settings.json"));

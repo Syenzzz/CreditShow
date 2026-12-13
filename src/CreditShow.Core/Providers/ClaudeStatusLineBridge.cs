@@ -40,6 +40,9 @@ public sealed record BridgeOperationResult(bool Success, string Message);
 public static class ClaudeStatusLineBridge
 {
     public const string BridgeExecutableName = "CreditShow.StatusLineBridge.exe";
+    public const string UnixBridgeExecutableName = "CreditShow.StatusLineBridge";
+    public const string MacOsBridgeExecutableName = "CreditShowStatusLineBridge";
+    public static string CurrentPlatformBridgeExecutableName => OperatingSystem.IsWindows() ? BridgeExecutableName : UnixBridgeExecutableName;
     public const string OfficialUsageUrl = "https://claude.ai/settings/usage";
 
     private static readonly JsonSerializerOptions IndentedSettingsOptions = new()
@@ -61,10 +64,20 @@ public static class ClaudeStatusLineBridge
         }
 
         executable = executable.Trim('"', '\'');
-        return executable.Equals(BridgeExecutableName, StringComparison.OrdinalIgnoreCase)
-            || (Path.IsPathFullyQualified(executable)
-                && Path.GetFileName(executable).Equals(BridgeExecutableName, StringComparison.OrdinalIgnoreCase));
+        if (IsKnownBridgeFileName(executable))
+        {
+            return true;
+        }
+
+        return (Path.IsPathFullyQualified(executable) || executable.StartsWith('/'))
+            && IsKnownBridgeFileName(Path.GetFileName(executable));
     }
+
+    private static bool IsKnownBridgeFileName(string? fileName) =>
+        !string.IsNullOrEmpty(fileName)
+        && (fileName.Equals(BridgeExecutableName, StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals(UnixBridgeExecutableName, StringComparison.OrdinalIgnoreCase)
+            || fileName.Equals(MacOsBridgeExecutableName, StringComparison.OrdinalIgnoreCase));
 
     public static ClaudeEnvironmentInfo InspectEnvironment(CreditShowPaths paths)
     {
@@ -198,11 +211,18 @@ public static class ClaudeStatusLineBridge
             : new JsonObject();
 
         newStatusLine["type"] = "command";
-        var shellPath = FindGitBash();
-        var executable = bridgeExecutablePath.Replace('\\', '/');
-        newStatusLine["command"] = shellPath is null
-            ? $"& '{executable.Replace("'", "''", StringComparison.Ordinal)}'"
-            : $"'{executable.Replace("'", "'\\''", StringComparison.Ordinal)}'";
+        if (!OperatingSystem.IsWindows())
+        {
+            newStatusLine["command"] = $"'{bridgeExecutablePath.Replace("'", "'\\''", StringComparison.Ordinal)}'";
+        }
+        else
+        {
+            var shellPath = FindGitBash();
+            var executable = bridgeExecutablePath.Replace('\\', '/');
+            newStatusLine["command"] = shellPath is null
+                ? $"& '{executable.Replace("'", "''", StringComparison.Ordinal)}'"
+                : $"'{executable.Replace("'", "'\\''", StringComparison.Ordinal)}'";
+        }
 
         if (!existingKey.Equals("statusLine", StringComparison.Ordinal))
         {
@@ -507,7 +527,6 @@ public static class ClaudeStatusLineBridge
 
     private static ProcessStartInfo CreateOriginalStatusLineStartInfo(string command)
     {
-        var bash = FindGitBash();
         var psi = new ProcessStartInfo
         {
             UseShellExecute = false,
@@ -517,6 +536,15 @@ public static class ClaudeStatusLineBridge
             RedirectStandardError = true
         };
 
+        if (!OperatingSystem.IsWindows())
+        {
+            psi.FileName = "/bin/sh";
+            psi.ArgumentList.Add("-c");
+            psi.ArgumentList.Add(command);
+            return psi;
+        }
+
+        var bash = FindGitBash();
         if (Regex.IsMatch(command, """^\s*(?:"[^"]+\.(?:cmd|bat)"|[^\s"]+\.(?:cmd|bat))(?:\s|$)""", RegexOptions.IgnoreCase))
         {
             // Keep Windows batch status lines working with their native interpreter.

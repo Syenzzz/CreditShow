@@ -9,8 +9,11 @@ permissions:
   contents: write
 
 jobs:
-  build-and-release:
+  build-windows:
     runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -35,8 +38,6 @@ jobs:
 
       - name: Publish self-contained win-x64
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
           $ver = "${{ steps.meta.outputs.version }}"
@@ -90,17 +91,7 @@ jobs:
           $patchSha256 = (Get-FileHash -Path $patchZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $patchSize = (Get-Item -Path $patchZipPath).Length
 
-          $notes = "增加了一些功能 or 修复了一些bug"
-          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
-          Set-Content -Path "dist/release-notes.txt" -Value $notes -Encoding utf8NoBOM
-          $manifest = [ordered]@{
-            tag_name          = $tag
-            name              = "CreditShow $tag"
-            body              = $notes
-            html_url          = "https://github.com/$repo/releases/tag/$tag"
-            draft             = $false
-            prerelease        = ($ver -match '-')
-            published_at      = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $winMeta = [ordered]@{
             patch_package     = [ordered]@{
               name                 = $patchZipName
               size                 = $patchSize
@@ -115,24 +106,125 @@ jobs:
               browser_download_url = "https://github.com/$repo/releases/download/$tag/$fxZipName"
               tfm                  = $fxTfm
             }
-            assets            = @(
-              [ordered]@{
-                name                 = $zipName
-                size                 = $size
-                digest               = "sha256:$sha256"
-                browser_download_url = "https://github.com/$repo/releases/download/$tag/$zipName"
-              }
-            )
+            asset             = [ordered]@{
+              name                 = $zipName
+              size                 = $size
+              digest               = "sha256:$sha256"
+              browser_download_url = "https://github.com/$repo/releases/download/$tag/$zipName"
+            }
           }
-          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "dist/latest.json" -Encoding utf8NoBOM
+          $winMeta | ConvertTo-Json -Depth 4 | Set-Content -Path "dist/win-meta.json" -Encoding utf8NoBOM
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: |
+            dist/CreditShow-${{ steps.meta.outputs.tag }}-win-x64.zip
+            dist/CreditShow-${{ steps.meta.outputs.tag }}-win-x64-framework.zip
+            dist/patch-${{ steps.meta.outputs.tag }}-x64.zip
+            dist/win-meta.json
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run macOS tests
+        working-directory: macos
+        run: swift test
+
+      - name: Package macOS Universal .app
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          VER="${VER#V}"
+          REPO="${GITHUB_REPOSITORY}"
+          bash macos/scripts/package-app.sh --version "$VER" --output dist-mac
+          ZIP_NAME="CreditShow-${TAG}-macos-universal.zip"
+          ZIP_PATH="dist-mac/${ZIP_NAME}"
+          SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
+          SIZE="$(stat -f%z "$ZIP_PATH")"
+          cat > dist-mac/mac-meta.json <<EOF
+          {
+            "name": "${ZIP_NAME}",
+            "size": ${SIZE},
+            "digest": "sha256:${SHA256}",
+            "browser_download_url": "https://github.com/${REPO}/releases/download/${TAG}/${ZIP_NAME}"
+          }
+          EOF
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: |
+            dist-mac/CreditShow-*-macos-universal.zip
+            dist-mac/mac-meta.json
+
+  publish-release:
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows assets
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: release-dist
+
+      - name: Download macOS assets
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-release
+          path: release-dist
+
+      - name: Build unified multi-platform latest.json
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os
+
+          tag = "${{ needs.build-windows.outputs.tag }}"
+          ver = "${{ needs.build-windows.outputs.version }}"
+          repo = "${{ github.repository }}"
+          notes = "增加了一些功能 or 修复了一些bug"
+
+          with open("release-dist/win-meta.json", "r", encoding="utf-8") as f:
+              win = json.load(f)
+          with open("release-dist/mac-meta.json", "r", encoding="utf-8") as f:
+              mac = json.load(f)
+
+          manifest = {
+              "tag_name": tag,
+              "name": f"CreditShow {tag}",
+              "body": notes,
+              "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "draft": False,
+              "prerelease": "-" in ver,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "patch_package": win["patch_package"],
+              "framework_package": win["framework_package"],
+              "macos_package": mac,
+              "assets": [
+                  win["asset"],
+                  mac,
+              ],
+          }
+
+          with open("release-dist/release-notes.txt", "w", encoding="utf-8") as f:
+              f.write(notes + "\n")
+          with open("release-dist/latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          PY
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          body_path: dist/release-notes.txt
+          body_path: release-dist/release-notes.txt
           generate_release_notes: false
           files: |
-            dist/CreditShow-${{ steps.meta.outputs.tag }}-win-x64.zip
-            dist/CreditShow-${{ steps.meta.outputs.tag }}-win-x64-framework.zip
-            dist/patch-${{ steps.meta.outputs.tag }}-x64.zip
-            dist/latest.json
+            release-dist/CreditShow-${{ needs.build-windows.outputs.tag }}-win-x64.zip
+            release-dist/CreditShow-${{ needs.build-windows.outputs.tag }}-win-x64-framework.zip
+            release-dist/patch-${{ needs.build-windows.outputs.tag }}-x64.zip
+            release-dist/CreditShow-${{ needs.build-windows.outputs.tag }}-macos-universal.zip
+            release-dist/latest.json

@@ -123,7 +123,8 @@ public static class ExecutableLocator
             StandardErrorEncoding = Encoding.UTF8
         };
 
-        if (ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || ext.Equals(".bat", StringComparison.OrdinalIgnoreCase))
+        if (OperatingSystem.IsWindows()
+            && (ext.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || ext.Equals(".bat", StringComparison.OrdinalIgnoreCase)))
         {
             var comSpec = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe";
             psi.FileName = comSpec;
@@ -137,6 +138,11 @@ public static class ExecutableLocator
             {
                 psi.ArgumentList.Add(arg);
             }
+
+            if (!OperatingSystem.IsWindows())
+            {
+                EnrichUnixPath(psi, Path.GetDirectoryName(fileName));
+            }
         }
 
         return psi;
@@ -146,7 +152,25 @@ public static class ExecutableLocator
     {
         if (!string.IsNullOrWhiteSpace(overridePath))
         {
-            return File.Exists(overridePath) ? overridePath : null;
+            var normalized = overridePath.Trim().Trim('"');
+            return !string.IsNullOrWhiteSpace(normalized) && File.Exists(normalized) ? normalized : null;
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var unixMatch = FindOnUnixSearchPaths("codex");
+            if (unixMatch is not null)
+            {
+                return unixMatch;
+            }
+
+            var userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string[] macCandidates =
+            [
+                "/Applications/Codex.app/Contents/Resources/codex",
+                Path.Combine(userHome, "Applications", "Codex.app", "Contents", "Resources", "codex")
+            ];
+            return macCandidates.FirstOrDefault(File.Exists);
         }
 
         var fromPath = FindOnPath("codex", [".exe", ".cmd", ".bat"]);
@@ -187,6 +211,24 @@ public static class ExecutableLocator
             return !string.IsNullOrWhiteSpace(normalized) && File.Exists(normalized) ? normalized : null;
         }
 
+        if (!OperatingSystem.IsWindows())
+        {
+            var unixMatch = FindOnUnixSearchPaths("agy");
+            if (unixMatch is not null)
+            {
+                return unixMatch;
+            }
+
+            var userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string[] unixCandidates =
+            [
+                Path.Combine(userHome, ".local", "bin", "agy"),
+                Path.Combine(userHome, ".agy", "bin", "agy"),
+                Path.Combine(userHome, "Library", "Application Support", "agy", "bin", "agy")
+            ];
+            return unixCandidates.FirstOrDefault(File.Exists);
+        }
+
         var fromPath = FindOnPath("agy", [".exe", ".cmd", ".bat"]);
         if (fromPath is not null)
         {
@@ -199,6 +241,18 @@ public static class ExecutableLocator
 
     public static bool IsAntigravityDesktopAppInstalled()
     {
+        if (OperatingSystem.IsMacOS())
+        {
+            var userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            return Directory.Exists("/Applications/Antigravity.app")
+                || Directory.Exists(Path.Combine(userHome, "Applications", "Antigravity.app"));
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
         var localPrograms = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Programs",
@@ -220,7 +274,25 @@ public static class ExecutableLocator
     {
         if (!string.IsNullOrWhiteSpace(overridePath))
         {
-            return File.Exists(overridePath) ? overridePath : null;
+            var normalized = overridePath.Trim().Trim('"');
+            return !string.IsNullOrWhiteSpace(normalized) && File.Exists(normalized) ? normalized : null;
+        }
+
+        if (!OperatingSystem.IsWindows())
+        {
+            var unixMatch = FindOnUnixSearchPaths("claude");
+            if (unixMatch is not null)
+            {
+                return unixMatch;
+            }
+
+            var userHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string[] unixCandidates =
+            [
+                Path.Combine(userHome, ".local", "bin", "claude"),
+                Path.Combine(userHome, ".claude", "local", "claude")
+            ];
+            return unixCandidates.FirstOrDefault(File.Exists);
         }
 
         var fromPath = FindOnPath("claude", [".exe", ".cmd", ".bat"]);
@@ -242,6 +314,87 @@ public static class ExecutableLocator
         }
 
         return null;
+    }
+
+    private static string? FindOnUnixSearchPaths(string commandName)
+    {
+        var fromPath = FindOnPath(commandName, [""]);
+        if (fromPath is not null)
+        {
+            return fromPath;
+        }
+
+        foreach (var dir in GetDefaultUnixBinDirectories())
+        {
+            var candidate = Path.Combine(dir, commandName);
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        return null;
+    }
+
+    private static IReadOnlyList<string> GetDefaultUnixBinDirectories()
+    {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var dirs = new List<string>
+        {
+            Path.Combine(home, ".local", "bin"),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            Path.Combine(home, ".npm-global", "bin"),
+            Path.Combine(home, ".volta", "bin"),
+            Path.Combine(home, ".bun", "bin"),
+            Path.Combine(home, ".cargo", "bin"),
+            Path.Combine(home, ".asdf", "shims"),
+            Path.Combine(home, ".local", "share", "mise", "shims"),
+            Path.Combine(home, ".fnm", "aliases", "default", "bin")
+        };
+
+        var nvmDir = Path.Combine(home, ".nvm", "versions", "node");
+        if (Directory.Exists(nvmDir))
+        {
+            try
+            {
+                var latestNodeBin = Directory.EnumerateDirectories(nvmDir)
+                    .OrderByDescending(static d => d, StringComparer.OrdinalIgnoreCase)
+                    .Select(d => Path.Combine(d, "bin"))
+                    .FirstOrDefault(Directory.Exists);
+                if (latestNodeBin is not null)
+                {
+                    dirs.Add(latestNodeBin);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return dirs;
+    }
+
+    private static void EnrichUnixPath(ProcessStartInfo psi, string? executableDirectory)
+    {
+        var existing = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        var segments = existing.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+        var seen = new HashSet<string>(segments, StringComparer.Ordinal);
+
+        if (!string.IsNullOrWhiteSpace(executableDirectory) && seen.Add(executableDirectory))
+        {
+            segments.Insert(0, executableDirectory);
+        }
+
+        foreach (var dir in GetDefaultUnixBinDirectories())
+        {
+            if (Directory.Exists(dir) && seen.Add(dir))
+            {
+                segments.Add(dir);
+            }
+        }
+
+        psi.Environment["PATH"] = string.Join(Path.PathSeparator, segments);
     }
 
     public static string? FindOnPath(string commandName, IReadOnlyList<string> extensions)

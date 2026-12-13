@@ -140,6 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         dockController?.persistPlacement()
+        dockController?.shutdown()
         autoRefreshTimer?.invalidate()
         uiTickTimer?.invalidate()
         startupUpdateTimer?.invalidate()
@@ -374,7 +375,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: DispatchQueue.main
         )
         source.setEventHandler { [weak self] in
-            self?.handleClaudeDirChange()
+            Task { @MainActor in
+                self?.handleClaudeDirChange()
+            }
         }
         source.resume()
         claudeDirWatcher = source
@@ -387,8 +390,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         claudeDebounceWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let coord = self.coordinator, let vm = self.viewModel, vm.visibleServices.contains(.claude) else { return }
-            Task { _ = await coord.refresh(.claude) }
+            Task { @MainActor in
+                guard let self, let coord = self.coordinator, let vm = self.viewModel, vm.visibleServices.contains(.claude) else { return }
+                _ = await coord.refresh(.claude)
+            }
         }
         claudeDebounceWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)

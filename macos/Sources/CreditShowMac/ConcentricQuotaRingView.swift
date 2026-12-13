@@ -36,8 +36,11 @@ final class ConcentricQuotaRingView: NSView {
         fatalError("init(coder:) not supported")
     }
 
-    deinit {
-        animationTimer?.invalidate()
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            stopAnimation()
+        }
     }
 
     override func updateTrackingAreas() {
@@ -114,7 +117,9 @@ final class ConcentricQuotaRingView: NSView {
         guard animationTimer == nil else { return }
         lastFrameTime = CFAbsoluteTimeGetCurrent()
         animationTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            self?.stepAnimation()
+            Task { @MainActor in
+                self?.stepAnimation()
+            }
         }
         if let animationTimer {
             RunLoop.main.add(animationTimer, forMode: .common)

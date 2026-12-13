@@ -251,10 +251,11 @@ final class FloatingDockController {
         }
     }
 
-    deinit {
+    func shutdown() {
         renderTimer?.invalidate()
-        if let globalClickMonitor { NSEvent.removeMonitor(globalClickMonitor) }
-        if let localClickMonitor { NSEvent.removeMonitor(localClickMonitor) }
+        renderTimer = nil
+        if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
+        if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
     }
 
     func show() {
@@ -624,12 +625,14 @@ final class FloatingDockController {
         }
         if localClickMonitor == nil {
             localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-                guard let self else { return event }
-                let win = event.window
-                if win !== self.detailPanel && win !== self.orderPanel && win !== self.panel {
-                    self.closeAllPopovers()
+                MainActor.assumeIsolated {
+                    guard let self else { return event }
+                    let win = event.window
+                    if win !== self.detailPanel && win !== self.orderPanel && win !== self.panel {
+                        self.closeAllPopovers()
+                    }
+                    return event
                 }
-                return event
             }
         }
     }

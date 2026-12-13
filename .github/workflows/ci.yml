@@ -35,7 +35,21 @@ jobs:
 
       - name: Run macOS Core tests
         working-directory: macos
-        run: swift test
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee /tmp/swift-test.log || {
+            grep -E "error:|failed|XCTAssert" /tmp/swift-test.log | head -n 20 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          }
 
       - name: Build and package Universal macOS .app
-        run: bash macos/scripts/package-app.sh --output dist-mac
+        run: |
+          set -o pipefail
+          bash macos/scripts/package-app.sh --output dist-mac 2>&1 | tee /tmp/mac-build.log || {
+            grep -E "error:" /tmp/mac-build.log | head -n 20 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          }

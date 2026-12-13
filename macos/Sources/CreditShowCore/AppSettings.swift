@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum DockEdge: String, Codable, Hashable, Sendable {
@@ -510,7 +511,12 @@ public enum AtomicJsonStore {
         let tempURL = dir.appendingPathComponent("\(url.lastPathComponent).\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString).tmp")
         do {
             try data.write(to: tempURL, options: [])
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: tempURL)
+            if Darwin.rename(tempURL.path, url.path) != 0 {
+                let code = errno
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: [
+                    NSLocalizedDescriptionKey: String(cString: strerror(code))
+                ])
+            }
         } catch {
             if FileManager.default.fileExists(atPath: tempURL.path) {
                 try? FileManager.default.removeItem(at: tempURL)

@@ -75,10 +75,6 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         refreshIcon()
     }
 
-    deinit {
-        appearanceObservation?.invalidate()
-    }
-
     func updateRing(_ summary: TrayRingSummary) {
         lastSummary = summary
         refreshIcon()

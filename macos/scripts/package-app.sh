@@ -62,7 +62,7 @@ case "$ARCH_MODE" in
 esac
 
 echo "Building CreditShow $TAG ($SUFFIX)..."
-swift build "${BUILD_FLAGS[@]}" --product CreditShow --product CreditShowStatusLineBridge
+swift build "${BUILD_FLAGS[@]}"
 BIN_DIR="$(swift build "${BUILD_FLAGS[@]}" --show-bin-path)"
 
 APP_BIN="$BIN_DIR/CreditShow"

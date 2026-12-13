@@ -48,7 +48,7 @@ jobs:
         run: |
           set -o pipefail
           bash macos/scripts/package-app.sh --output dist-mac 2>&1 | tee /tmp/mac-build.log || {
-            grep -E "error:" /tmp/mac-build.log | head -n 20 | while IFS= read -r line; do
+            tail -n 20 /tmp/mac-build.log | while IFS= read -r line; do
               echo "::error::${line}"
             done
             exit 1

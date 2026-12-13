@@ -423,7 +423,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.runModal()
     }
 
-    static func resolveBridgeExecutablePath() -> String {
+    nonisolated static func resolveBridgeExecutablePath() -> String {
         if let exeURL = Bundle.main.executableURL {
             let sibling = exeURL.deletingLastPathComponent().appendingPathComponent(ClaudeStatusLineBridge.bridgeExecutableName)
             if FileManager.default.fileExists(atPath: sibling.path) {

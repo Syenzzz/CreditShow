@@ -63,7 +63,11 @@ private final class FlippedContainerView: NSView {
 }
 
 private final class DockInteractionView: NSView {
-    var isPointInsideBody: ((CGPoint) -> Bool)?
+    var bodyPath: CGPath? {
+        didSet {
+            if bodyPath != oldValue { needsDisplay = true }
+        }
+    }
     var isDragActive: (() -> Bool)?
     var onMouseEntered: ((CGPoint) -> Void)?
     var onMouseMoved: ((CGPoint) -> Void)?
@@ -79,16 +83,31 @@ private final class DockInteractionView: NSView {
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        // WindowServer passes fully transparent pixels through before AppKit hit testing.
+        // Cover the gaps in the rings, leaving the shadow and rounded corners transparent.
+        guard let bodyPath, let context = NSGraphicsContext.current?.cgContext else { return }
+        context.setFillColor(gray: 0, alpha: 1.0 / 255.0)
+        context.addPath(bodyPath)
+        context.fillPath()
+    }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         // `point` is in superview coordinates. Convert to self before shape testing.
         let local = convert(point, from: superview)
         if isDragActive?() == true {
             return self
         }
-        guard bounds.contains(local), isPointInsideBody?(local) ?? true else {
+        guard bounds.contains(local), bodyPath?.contains(local) == true else {
             return nil
         }
-        return super.hitTest(point)
+        // AppKit asks the hit view about the first click when another app or a popover
+        // has focus. Keep clicks and drags here, where we already resolve the pressed ring.
+        return self
     }
 
     override func updateTrackingAreas() {
@@ -125,7 +144,7 @@ private final class DockInteractionView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        guard isDragActive?() == true || (isPointInsideBody?(pt) ?? true) else { return }
+        guard isDragActive?() == true || bodyPath?.contains(pt) == true else { return }
         onMouseDown?(event)
     }
 
@@ -139,12 +158,12 @@ private final class DockInteractionView: NSView {
 
     override func rightMouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        guard isPointInsideBody?(pt) ?? true else { return }
+        guard bodyPath?.contains(pt) == true else { return }
         onRightMouseDown?(event)
     }
 
     private func updateHoverState(at pt: CGPoint) {
-        let inside = isPointInsideBody?(pt) ?? bounds.contains(pt)
+        let inside = bodyPath?.contains(pt) == true
         if inside {
             if !insideBodyHover {
                 insideBodyHover = true
@@ -595,15 +614,6 @@ final class FloatingDockController: NSObject {
             return self.dragPending || self.motionMode == .peeling || self.motionMode == .freeDrag
         }
 
-        rootView.isPointInsideBody = { [weak self] localPt in
-            guard let self else { return false }
-            let surfacePt = CGPoint(
-                x: localPt.x + self.bodyOffsetInSurface.x,
-                y: localPt.y + self.bodyOffsetInSurface.y
-            )
-            return self.glassView.containsInteractivePoint(surfacePt)
-        }
-
         rootView.onMouseEntered = { [weak self] pt in
             guard let self else { return }
             self.isHovered = true
@@ -960,7 +970,7 @@ final class FloatingDockController: NSObject {
 
     private func handleMouseDown(_ event: NSEvent) {
         let localPt = rootView.convert(event.locationInWindow, from: nil)
-        guard rootView.isPointInsideBody?(localPt) ?? true else { return }
+        guard rootView.bodyPath?.contains(localPt) == true else { return }
 
         let layout = captureScreenLayout()
         dragPending = true
@@ -1665,6 +1675,8 @@ final class FloatingDockController: NSObject {
             specularIntensity: reduceMotion ? 0.0 : specIntensity,
             shimmerProgress: reduceMotion ? -1.0 : shimmerProgress
         ))
+        var toBody = CGAffineTransform(translationX: -bodyOffsetInSurface.x, y: -bodyOffsetInSurface.y)
+        rootView.bodyPath = glassView.interactiveBodyPath().copy(using: &toBody)
     }
 
     // MARK: - Multi-Screen Coordinate Helpers (P1-4)

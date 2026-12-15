@@ -561,7 +561,7 @@ assert len(backups) == 1, f"Expected exactly 1 backup file in {data_dir}, found:
 with open(backups[0], "r", encoding="utf-8") as f:
     backup = json.load(f)
 assert backup.get("hadStatusLine") is True, f"Backup hadStatusLine != True: {backup}"
-assert os.path.normpath(backup.get("settingsPath", "")) == os.path.normpath(settings_path), (
+assert os.path.realpath(backup.get("settingsPath", "")) == os.path.realpath(settings_path), (
     f"Backup settingsPath mismatch: {backup.get('settingsPath')!r} != {settings_path!r}"
 )
 restored = json.loads(backup.get("originalStatusLineRawJson") or "{}")

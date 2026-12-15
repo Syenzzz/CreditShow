@@ -182,8 +182,8 @@ public enum ClaudeStatusLineBridge {
         if let recordedPath = backup.settingsPath?.trimmingCharacters(in: .whitespacesAndNewlines),
            !recordedPath.isEmpty
         {
-            let expectedPath = paths.claudeSettingsPath.standardizedFileURL.path
-            let actualPath = URL(fileURLWithPath: recordedPath).standardizedFileURL.path
+            let expectedPath = paths.claudeSettingsPath.standardizedFileURL.resolvingSymlinksInPath().path
+            let actualPath = URL(fileURLWithPath: recordedPath).standardizedFileURL.resolvingSymlinksInPath().path
             if expectedPath != actualPath {
                 return .corrupted("Claude 状态栏备份所属配置路径不匹配，已保留当前配置和备份。")
             }

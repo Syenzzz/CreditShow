@@ -58,7 +58,7 @@ jobs:
         run: |
           set -o pipefail
           bash macos/scripts/smoke-test.sh dist-mac/CreditShow.app preview-output 2>&1 | tee /tmp/mac-smoke.log || {
-            tail -n 30 /tmp/mac-smoke.log | while IFS= read -r line; do
+            grep -v '^[[:space:]]*$' /tmp/mac-smoke.log | tail -n 8 | while IFS= read -r line; do
               echo "::error::${line}"
             done
             exit 1

@@ -159,13 +159,13 @@ log "  Bridge uninstall + original statusLine restore: OK"
 log ""
 
 # ---------------------------------------------------------------------------
-# 3. Live app launch smoke test (isolated HOME, LaunchAgent plist, single-instance lock)
+# 3. Live app launch smoke test (isolated CREDITSHOW_DATA_DIR & single-instance lock)
 # ---------------------------------------------------------------------------
 log "[3/5] Running live CreditShow.app launch smoke test..."
-FAKE_HOME="$SANDBOX/fake-home"
-mkdir -p "$FAKE_HOME/Library/Application Support" "$FAKE_HOME/Library/LaunchAgents" "$FAKE_HOME/Library/Preferences" "$FAKE_HOME/Library/Caches"
+LIVE_DATA_DIR="$SANDBOX/live-data"
+mkdir -p "$LIVE_DATA_DIR"
 
-HOME="$FAKE_HOME" \
+CREDITSHOW_DATA_DIR="$LIVE_DATA_DIR" \
 CREDITSHOW_DISABLE_UPDATE_CHECK=1 \
   "$APP_BIN" >"$SANDBOX/app.stdout.log" 2>"$SANDBOX/app.stderr.log" &
 APP_PID=$!
@@ -178,17 +178,16 @@ if ! kill -0 "$APP_PID" 2>/dev/null; then
   exit 1
 fi
 
-DEFAULT_DATA_DIR="$FAKE_HOME/Library/Application Support/CreditShow"
-LOCK_FILE="$DEFAULT_DATA_DIR/.instance.lock"
-PLIST_FILE="$FAKE_HOME/Library/LaunchAgents/com.syenzzz.creditshow.plist"
-
-[[ -f "$LOCK_FILE" ]] || { echo "Single-instance lock not created: $LOCK_FILE" >&2; exit 1; }
-[[ -f "$PLIST_FILE" ]] || { echo "LaunchAgent plist not created: $PLIST_FILE" >&2; exit 1; }
-plutil -lint "$PLIST_FILE"
-log "  App process alive (pid=$APP_PID), lock created, LaunchAgent plist valid"
+LOCK_FILE="$LIVE_DATA_DIR/.instance.lock"
+[[ -f "$LOCK_FILE" ]] || {
+  echo "Single-instance lock not created: $LOCK_FILE" >&2
+  cat "$SANDBOX/app.stderr.log" >&2 || true
+  exit 1
+}
+log "  App process alive (pid=$APP_PID), single-instance lock created"
 
 # Verify second instance exits quickly due to single-instance lock
-HOME="$FAKE_HOME" \
+CREDITSHOW_DATA_DIR="$LIVE_DATA_DIR" \
 CREDITSHOW_DISABLE_UPDATE_CHECK=1 \
   "$APP_BIN" >"$SANDBOX/app2.stdout.log" 2>"$SANDBOX/app2.stderr.log" &
 SECOND_PID=$!

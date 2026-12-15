@@ -21,6 +21,7 @@ private final class PreviewSeparatorView: NSView {
         fatalError("init(coder:) not supported")
     }
 
+    override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -497,27 +498,25 @@ enum PreviewRenderer {
     }
 
     private static func renderAppKitView(_ view: NSView) -> CGImage? {
-        let size = view.bounds.size
-        let pxW = max(1, Int(round(size.width * renderScale)))
-        let pxH = max(1, Int(round(size.height * renderScale)))
-        guard let rep = NSBitmapImageRep(
-            bitmapDataPlanes: nil,
-            pixelsWide: pxW,
-            pixelsHigh: pxH,
-            bitsPerSample: 8,
-            samplesPerPixel: 4,
-            hasAlpha: true,
-            isPlanar: false,
-            colorSpaceName: .deviceRGB,
-            bytesPerRow: 0,
-            bitsPerPixel: 0
-        ) else {
-            return nil
+        renderCanvas(size: view.bounds.size) { ctx, _ in
+            let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: true)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = nsCtx
+            drawViewTree(view, in: nsCtx)
+            NSGraphicsContext.restoreGraphicsState()
         }
-        rep.size = size
-        view.layoutSubtreeIfNeeded()
-        view.cacheDisplay(in: view.bounds, to: rep)
-        return rep.cgImage
+    }
+
+    private static func drawViewTree(_ view: NSView, in nsCtx: NSGraphicsContext) {
+        guard !view.isHidden else { return }
+        let cg = nsCtx.cgContext
+        cg.saveGState()
+        cg.translateBy(x: view.frame.origin.x, y: view.frame.origin.y)
+        view.draw(view.bounds)
+        for sub in view.subviews {
+            drawViewTree(sub, in: nsCtx)
+        }
+        cg.restoreGState()
     }
 
     private static func renderSwiftUI<V: View>(_ view: V) -> CGImage? {

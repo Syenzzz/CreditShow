@@ -39,6 +39,11 @@ VERSION="${VERSION#v}"
 VERSION="${VERSION#V}"
 TAG="v$VERSION"
 
+case "$OUTPUT_DIR" in
+  /*) ;;
+  *) OUTPUT_DIR="$(pwd)/$OUTPUT_DIR" ;;
+esac
+
 cd "$MACOS_DIR"
 
 BUILD_FLAGS=(-c release)

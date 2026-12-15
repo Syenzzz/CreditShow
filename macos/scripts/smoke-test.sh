@@ -4,6 +4,11 @@ set -euo pipefail
 APP_PATH="${1:-dist-mac/CreditShow.app}"
 PREVIEW_DIR="${2:-preview-output}"
 
+if [[ ! -d "$APP_PATH" ]]; then
+  echo "App bundle directory not found: $APP_PATH (cwd: $(pwd))" >&2
+  exit 1
+fi
+
 APP_PATH="$(cd "$(dirname "$APP_PATH")" && pwd)/$(basename "$APP_PATH")"
 mkdir -p "$PREVIEW_DIR"
 PREVIEW_DIR="$(cd "$PREVIEW_DIR" && pwd)"

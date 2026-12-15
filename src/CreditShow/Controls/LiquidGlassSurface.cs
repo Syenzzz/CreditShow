@@ -18,6 +18,7 @@ public sealed class LiquidGlassSurface : FrameworkElement
 {
     public const double OrbDiameter = 44.0;
     public const double OrbRadius = OrbDiameter * 0.5;
+    internal const double OrbCollapseThreshold = 0.90;
 
     private const double CircleKappa = 0.5522847498;
     private const double BaseMeniscusFlare = 10.5;
@@ -408,6 +409,11 @@ public sealed class LiquidGlassSurface : FrameworkElement
         shadowElevation = Math.Clamp(shadowElevation, 0.0, 1.0);
         specularIntensity = Math.Clamp(specularIntensity, 0.0, 1.0);
         var finiteGap = double.IsFinite(wallGap) ? Math.Clamp(wallGap, 0.0, 200.0) : 200.0;
+        // The orb uses pointer and velocity highlights only. A stationary orb needs no wave redraws.
+        if (IsOrb(edge, allowWallClip, adhesion, wallTether, collapse))
+        {
+            breathAmount = 0;
+        }
 
         if (_edge == edge
             && _allowWallClip == allowWallClip
@@ -456,6 +462,9 @@ public sealed class LiquidGlassSurface : FrameworkElement
         InvalidateVisual();
     }
 
+    private static bool IsOrb(DockEdge edge, bool allowWallClip, double adhesion, double wallTether, double collapse) =>
+        !allowWallClip && (edge == DockEdge.None || adhesion <= 0.002) && wallTether <= 0.002 && collapse >= OrbCollapseThreshold;
+
     protected override void OnRender(DrawingContext dc)
     {
         base.OnRender(dc);
@@ -468,7 +477,7 @@ public sealed class LiquidGlassSurface : FrameworkElement
         var body = ComputeMorphBodyRect(ActualWidth, ActualHeight, _edge, _adhesion, _collapse, _wallAnchor);
         var effectiveAdhesion = _edge != DockEdge.None ? Math.Clamp(_adhesion, 0.0, 1.04) : 0.0;
 
-        if (!_allowWallClip && effectiveAdhesion <= 0.002 && _wallTether <= 0.002 && _collapse >= 0.90)
+        if (IsOrb(_edge, _allowWallClip, effectiveAdhesion, _wallTether, _collapse))
         {
             var center = new MediaPoint(body.Left + body.Width / 2.0, body.Top + body.Height / 2.0);
             var radius = Math.Min(body.Width, body.Height) / 2.0;

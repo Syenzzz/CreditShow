@@ -65,12 +65,25 @@ public enum LaunchAgentManager {
         _ enabled: Bool,
         executablePath: String?,
         plistURL: URL = defaultPlistURL(),
-        label: String = defaultLabel
+        label: String = defaultLabel,
+        allowUnstablePath: Bool = false,
+        requireExecutable: Bool = false,
+        volumeInspector: AppLocationGuard.VolumeInspector? = nil
     ) -> (success: Bool, errorMessage: String?) {
         do {
             if enabled {
                 guard let resolved = resolveExecutablePath(candidatePath: executablePath) else {
                     return (false, "当前启动方式不支持设置开机自启。")
+                }
+                if !allowUnstablePath {
+                    let assessment = AppLocationGuard.assess(
+                        executablePath: resolved,
+                        requireExecutable: requireExecutable,
+                        volumeInspector: volumeInspector
+                    )
+                    if !assessment.isStableForRegistration {
+                        return (false, assessment.userMessage ?? "当前程序路径不稳定，请将 CreditShow.app 移至 /Applications 后再开启开机自启。")
+                    }
                 }
                 let dict = buildPlistDictionary(executablePath: resolved, label: label)
                 let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)

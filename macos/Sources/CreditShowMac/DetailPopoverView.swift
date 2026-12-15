@@ -120,7 +120,7 @@ struct DetailCardView: View {
             .padding(.vertical, 12)
             .frame(minWidth: 232, maxWidth: 300, alignment: .leading)
             .background(ObsidianGlassCardBackground(cornerRadius: 15))
-            .padding(12)
+            .padding(24)
         }
     }
 }
@@ -164,6 +164,7 @@ struct ObsidianGlassCardBackground: View {
 
 final class FloatingGlassPopoverPanel: NSPanel {
     var onEscapeKey: (() -> Void)?
+    var onResignKey: (() -> Void)?
 
     init() {
         super.init(
@@ -181,6 +182,11 @@ final class FloatingGlassPopoverPanel: NSPanel {
     }
 
     override var canBecomeKey: Bool { true }
+
+    override func resignKey() {
+        super.resignKey()
+        onResignKey?()
+    }
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { // Escape

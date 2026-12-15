@@ -177,6 +177,8 @@ public readonly record struct AppVersion(
         return leftParts.Length.CompareTo(rightParts.Length);
     }
 
+    public bool IsPreRelease => !string.IsNullOrWhiteSpace(PreRelease);
+
     public override string ToString() =>
         string.IsNullOrEmpty(PreRelease) ? $"{Major}.{Minor}.{Patch}" : $"{Major}.{Minor}.{Patch}-{PreRelease}";
 
@@ -332,7 +334,12 @@ public sealed partial class AppUpdater
             return new UpdateCheckResult(UpdateCheckStatus.UpToDate, current.ToString());
         }
 
-        if (AppVersion.TryParse(release.Version, out var remoteVersion) && remoteVersion.CompareTo(current) > 0)
+        if (!AppVersion.TryParse(release.Version, out var remoteVersion) || remoteVersion.IsPreRelease)
+        {
+            return new UpdateCheckResult(UpdateCheckStatus.UpToDate, current.ToString());
+        }
+
+        if (remoteVersion.CompareTo(current) > 0)
         {
             return new UpdateCheckResult(UpdateCheckStatus.UpdateAvailable, current.ToString(), release);
         }
@@ -390,7 +397,7 @@ public sealed partial class AppUpdater
             }
 
             var tag = ExtractTagFromReleaseUri(finalUri);
-            if (tag is null || !AppVersion.TryParse(tag, out var remoteVersion))
+            if (tag is null || !AppVersion.TryParse(tag, out var remoteVersion) || remoteVersion.IsPreRelease)
             {
                 return new UpdateCheckResult(UpdateCheckStatus.UpToDate, current.ToString());
             }
@@ -558,7 +565,7 @@ public sealed partial class AppUpdater
         }
 
         var tagName = TryGetString(root, "tag_name")?.Trim();
-        if (string.IsNullOrWhiteSpace(tagName) || !AppVersion.TryParse(tagName, out var parsed))
+        if (string.IsNullOrWhiteSpace(tagName) || !AppVersion.TryParse(tagName, out var parsed) || parsed.IsPreRelease)
         {
             return null;
         }

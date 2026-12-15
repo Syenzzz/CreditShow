@@ -235,7 +235,7 @@ public sealed class RefreshCoordinator
             && !string.IsNullOrWhiteSpace(incoming.LogonSessionId)
             && !string.Equals(previous.LogonSessionId, incoming.LogonSessionId, StringComparison.Ordinal);
 
-        var isTransientFailure = incoming.State is ProviderState.Error or ProviderState.RateLimited or ProviderState.Unavailable;
+        var isTransientFailure = incoming.State is ProviderState.Error or ProviderState.RateLimited;
         if (isTransientFailure && previous is not null && previous.HasQuotaData && !accountChanged && !unverifiedSessionChanged && previous.CapturedAtUtc.HasValue)
         {
             var captured = previous.CapturedAtUtc.Value;

@@ -1,5 +1,8 @@
 import CreditShowCore
+import Darwin
 import Foundation
+
+signal(SIGPIPE, SIG_IGN)
 
 let stdinData = FileHandle.standardInput.readDataToEndOfFile()
 let paths = CreditShowPaths()

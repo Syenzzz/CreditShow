@@ -11,6 +11,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private let isSnapToEdge: () -> Bool
     private let isLaunchAtStartup: () -> Bool
+    private let getLaunchAtStartupMenuLabel: (() -> String)?
     private let getServiceOrder: () -> [ServiceId]
     private let getVisibleServices: () -> [ServiceId]
     private let onSetServiceVisibility: (ServiceId, Bool) -> Void
@@ -24,10 +25,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private let getUpdateMenuLabel: () -> String
     private let onCheckUpdates: () -> Void
     private let onExit: () -> Void
+    private let onMenuWillOpen: () -> Void
 
     init(
         isSnapToEdge: @escaping () -> Bool,
         isLaunchAtStartup: @escaping () -> Bool,
+        getLaunchAtStartupMenuLabel: (() -> String)? = nil,
         getServiceOrder: @escaping () -> [ServiceId],
         getVisibleServices: @escaping () -> [ServiceId],
         onSetServiceVisibility: @escaping (ServiceId, Bool) -> Void,
@@ -40,10 +43,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         onToggleLaunchAtStartup: @escaping () -> Void,
         getUpdateMenuLabel: @escaping () -> String,
         onCheckUpdates: @escaping () -> Void,
-        onExit: @escaping () -> Void
+        onExit: @escaping () -> Void,
+        onMenuWillOpen: @escaping () -> Void = {}
     ) {
         self.isSnapToEdge = isSnapToEdge
         self.isLaunchAtStartup = isLaunchAtStartup
+        self.getLaunchAtStartupMenuLabel = getLaunchAtStartupMenuLabel
         self.getServiceOrder = getServiceOrder
         self.getVisibleServices = getVisibleServices
         self.onSetServiceVisibility = onSetServiceVisibility
@@ -57,6 +62,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         self.getUpdateMenuLabel = getUpdateMenuLabel
         self.onCheckUpdates = onCheckUpdates
         self.onExit = onExit
+        self.onMenuWillOpen = onMenuWillOpen
 
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
@@ -75,6 +81,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         refreshIcon()
     }
 
+    var isReady: Bool { statusItem.button != nil }
+
     func updateRing(_ summary: TrayRingSummary) {
         lastSummary = summary
         refreshIcon()
@@ -87,10 +95,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
         let isRightClick = event.type == .rightMouseUp || event.modifierFlags.contains(.control)
         if isRightClick {
+            onMenuWillOpen()
             rebuildMenu()
-            statusItem.menu = menu
-            statusItem.button?.performClick(nil)
-            statusItem.menu = nil
+            let anchor = NSPoint(x: 0, y: sender.bounds.height + 4)
+            menu.popUp(positioning: nil, at: anchor, in: sender)
         } else {
             onShowWindow()
         }
@@ -98,6 +106,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         rebuildMenu()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        onMenuWillOpen()
     }
 
     func buildContextMenu() -> NSMenu {
@@ -112,6 +124,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     private func populateMenu(_ targetMenu: NSMenu) {
+        targetMenu.autoenablesItems = false
         let order = getServiceOrder()
         let visible = getVisibleServices()
         for service in order {
@@ -148,6 +161,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         targetMenu.addItem(.separator())
 
+        let showItem = NSMenuItem(title: "显示悬浮条", action: #selector(showWindowAction), keyEquivalent: "")
+        showItem.target = self
+        targetMenu.addItem(showItem)
+
         let refreshItem = NSMenuItem(title: "立即刷新", action: #selector(refreshAction), keyEquivalent: "r")
         refreshItem.target = self
         targetMenu.addItem(refreshItem)
@@ -161,9 +178,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         snapItem.state = isSnapToEdge() ? .on : .off
         targetMenu.addItem(snapItem)
 
-        let startupItem = NSMenuItem(title: "开机自启", action: #selector(toggleStartupAction), keyEquivalent: "")
+        let startupConfigured = isLaunchAtStartup()
+        let startupTitle = getLaunchAtStartupMenuLabel?() ?? (startupConfigured ? "开机自启（已写入登录项）" : "开机自启")
+        let startupItem = NSMenuItem(title: startupTitle, action: #selector(toggleStartupAction), keyEquivalent: "")
         startupItem.target = self
-        startupItem.state = isLaunchAtStartup() ? .on : .off
+        startupItem.state = startupConfigured ? .on : .off
+        startupItem.toolTip = "仅写入用户 LaunchAgent 登录项；实际生效受“系统设置 › 通用 › 登录项”授权控制。"
         targetMenu.addItem(startupItem)
 
         let updateItem = NSMenuItem(title: getUpdateMenuLabel(), action: #selector(checkUpdatesAction), keyEquivalent: "")
@@ -187,6 +207,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         onSetAntigravityPlan((raw == nil || raw!.isEmpty) ? nil : raw)
     }
 
+    @objc private func showWindowAction() { onShowWindow() }
     @objc private func refreshAction() { onRefresh() }
     @objc private func openCustomOrderAction() { onOpenCustomOrder() }
     @objc private func toggleSnapAction() { onToggleSnapToEdge() }

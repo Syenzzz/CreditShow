@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Windows;
 using System.Windows.Media;
 using MediaBrush = System.Windows.Media.Brush;
@@ -60,8 +59,7 @@ public sealed class ConcentricQuotaRing : FrameworkElement
     private double _targetInner;
     private bool _hasRendered;
     private bool _animating;
-    private long _lastTicks;
-    private TimeSpan _lastRenderingTime = TimeSpan.MinValue;
+    private AnimationFrameClock _frameClock;
 
     public ConcentricQuotaRing()
     {
@@ -219,8 +217,7 @@ public sealed class ConcentricQuotaRing : FrameworkElement
         }
 
         _animating = true;
-        _lastTicks = Stopwatch.GetTimestamp();
-        _lastRenderingTime = TimeSpan.MinValue;
+        _frameClock.Start();
         CompositionTarget.Rendering += OnRendering;
     }
 
@@ -237,19 +234,10 @@ public sealed class ConcentricQuotaRing : FrameworkElement
 
     private void OnRendering(object? sender, EventArgs e)
     {
-        if (e is RenderingEventArgs args)
+        if (e is not RenderingEventArgs args || !_frameClock.TryAdvance(args.RenderingTime, out var dt))
         {
-            if (args.RenderingTime == _lastRenderingTime)
-            {
-                return;
-            }
-
-            _lastRenderingTime = args.RenderingTime;
+            return;
         }
-
-        var now = Stopwatch.GetTimestamp();
-        var dt = Math.Clamp((now - _lastTicks) / (double)Stopwatch.Frequency, 1.0 / 240.0, 1.0 / 30.0);
-        _lastTicks = now;
 
         var alpha = 1.0 - Math.Exp(-10.5 * dt);
         _displayOuter += (_targetOuter - _displayOuter) * alpha;

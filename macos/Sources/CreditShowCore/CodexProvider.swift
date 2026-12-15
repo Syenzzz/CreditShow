@@ -34,9 +34,14 @@ public protocol CodexAppServerClient: Sendable {
 
 public final class StdioCodexAppServerClient: CodexAppServerClient, @unchecked Sendable {
     private let overrideExecutablePath: String?
+    private let environment: [String: String]
 
-    public init(overrideExecutablePath: String? = nil) {
+    public init(
+        overrideExecutablePath: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
         self.overrideExecutablePath = overrideExecutablePath
+        self.environment = environment
     }
 
     public func readAccountAndRateLimits(timeout: TimeInterval) async -> CodexRpcExchangeResult {
@@ -49,14 +54,17 @@ public final class StdioCodexAppServerClient: CodexAppServerClient, @unchecked S
     }
 
     private func runSync(timeout: TimeInterval) -> CodexRpcExchangeResult {
-        guard let executable = ExecutableLocator.findCodexExecutable(overridePath: overrideExecutablePath) else {
+        guard let executable = ExecutableLocator.findCodexExecutable(
+            overridePath: overrideExecutablePath,
+            environment: environment
+        ) else {
             return CodexRpcExchangeResult(notFound: true, transportError: "未找到 codex 可执行文件")
         }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = ["app-server"]
-        process.environment = ExecutableLocator.enrichedEnvironment(executablePath: executable)
+        process.environment = ExecutableLocator.enrichedEnvironment(executablePath: executable, base: environment)
 
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
@@ -110,7 +118,8 @@ public final class StdioCodexAppServerClient: CodexAppServerClient, @unchecked S
             }
         }
 
-        let initReq = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"creditshow","version":"1.0.3"},"capabilities":{"experimentalApi":true}}}"#
+        let clientVer = AppUpdater.currentVersion()
+        let initReq = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"creditshow\",\"version\":\"\(clientVer)\"},\"capabilities\":{\"experimentalApi\":true}}}"
         writeLine(initReq)
 
         var accountResult: String?

@@ -1,0 +1,186 @@
+{
+  "capturedAtUtc": "2026-12-10T04:00:00Z",
+  "sameNameDistinctPools": {
+    "usageJson": {
+      "status": "SUCCESS",
+      "command": {
+        "data": {
+          "groups": [
+            {
+              "id": "gemini-pool-a",
+              "name": "Gemini",
+              "buckets": [
+                {
+                  "id": "gemini-pro-5h",
+                  "window": "5h",
+                  "remaining_percent": 80,
+                  "reset_time": "2026-12-10T09:00:00Z"
+                },
+                {
+                  "id": "gemini-pro-7d",
+                  "window": "7d",
+                  "remaining_percent": 90,
+                  "reset_time": "2026-12-17T04:00:00Z"
+                }
+              ]
+            },
+            {
+              "id": "gemini-pool-b",
+              "name": "Gemini",
+              "buckets": [
+                {
+                  "id": "gemini-flash-5h",
+                  "window": "5h",
+                  "remaining_percent": 25,
+                  "reset_time": "2026-12-10T09:00:00Z"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "expectedPoolKeys": [
+      "buckets:gemini-pro-5h|gemini-pro-7d",
+      "buckets:gemini-flash-5h"
+    ],
+    "expectedMinFiveHourFraction": 0.25
+  },
+  "sharedPoolMergeAndFilter": {
+    "usageJson": {
+      "status": "SUCCESS",
+      "command": {
+        "data": {
+          "groups": [
+            {
+              "id": "gemini-pro-a",
+              "name": "Gemini Pro",
+              "buckets": [
+                {
+                  "id": "shared-gemini-5h",
+                  "window": "5h",
+                  "remaining_fraction": 0.82,
+                  "reset_time": "2026-12-10T09:00:00Z"
+                },
+                {
+                  "id": "shared-gemini-7d",
+                  "window": "7d",
+                  "remaining_fraction": 0.91,
+                  "reset_time": "2026-12-17T04:00:00Z"
+                }
+              ]
+            },
+            {
+              "id": "gemini-pro-b",
+              "name": "Gemini Flash",
+              "buckets": [
+                {
+                  "id": "shared-gemini-7d",
+                  "window": "7d",
+                  "remaining_fraction": 0.91,
+                  "reset_time": "2026-12-17T04:00:00Z"
+                },
+                {
+                  "id": "shared-gemini-5h",
+                  "window": "5h",
+                  "remaining_fraction": 0.82,
+                  "reset_time": "2026-12-10T09:00:00Z"
+                }
+              ]
+            },
+            {
+              "id": "gemini-extra",
+              "name": "Gemini Thinking",
+              "buckets": [
+                {
+                  "window": "5h",
+                  "remaining_percent": 64,
+                  "reset_time": "2026-12-10T09:00:00Z"
+                }
+              ]
+            },
+            {
+              "id": "third-party-shared",
+              "name": "Claude / GPT",
+              "buckets": [
+                {
+                  "id": "tp-claude-gpt-5h",
+                  "window": "5h",
+                  "remaining_fraction": 0.12,
+                  "reset_time": "2026-12-10T09:00:00Z"
+                }
+              ]
+            },
+            {
+              "id": "gpt-oss-pool",
+              "name": "Partner Models",
+              "buckets": [
+                {
+                  "id": "tp-gpt-5h",
+                  "window": "5h",
+                  "remaining_fraction": 0.08,
+                  "reset_time": "2026-12-10T09:00:00Z"
+                }
+              ]
+            },
+            {
+              "id": "claude-sonnet-pool",
+              "name": "External Pool",
+              "buckets": [
+                {
+                  "id": "tp-claude-5h",
+                  "window": "5h",
+                  "remaining_fraction": 0.05,
+                  "reset_time": "2026-12-10T09:00:00Z"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "expectedMergedGroupName": "Gemini Pro / Gemini Flash",
+    "expectedMergedWindowCount": 2,
+    "expectedParsedPoolKeys": [
+      "buckets:shared-gemini-5h|shared-gemini-7d",
+      "id:gemini-extra",
+      "buckets:tp-claude-gpt-5h",
+      "buckets:tp-gpt-5h",
+      "buckets:tp-claude-5h"
+    ],
+    "expectedDisplayedPoolKeys": [
+      "buckets:shared-gemini-5h|shared-gemini-7d",
+      "id:gemini-extra"
+    ],
+    "expectedExcludedPoolKeys": [
+      "buckets:tp-claude-gpt-5h",
+      "buckets:tp-gpt-5h",
+      "buckets:tp-claude-5h"
+    ],
+    "expectedAntigravityMinFiveHourFraction": 0.64
+  },
+  "standaloneClaude": {
+    "userStateJson": {
+      "oauthAccount": {
+        "accountUuid": "fixture-claude-u1",
+        "organizationUuid": "fixture-claude-o1",
+        "subscriptionType": "pro"
+      }
+    },
+    "statusLinePayloadJson": {
+      "rate_limits": {
+        "five_hour": {
+          "used_percentage": 30,
+          "resets_at": 1796893200
+        },
+        "seven_day": {
+          "used_percentage": 45,
+          "resets_at": 1797480000
+        }
+      }
+    },
+    "expectedFiveHourText": "70%",
+    "expectedSevenDayText": "55%",
+    "expectedFiveHourFraction": 0.7
+  }
+}

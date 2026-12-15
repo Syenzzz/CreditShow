@@ -7,6 +7,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -19,6 +22,140 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Verify release tag parser
+        shell: pwsh
+        run: |
+          $py = if (Get-Command python -ErrorAction SilentlyContinue) { 'python' } else { 'python3' }
+          @'
+          import json, subprocess, sys
+
+          def run_parser(args):
+              return subprocess.run(
+                  [sys.executable, "scripts/parse-release-tag.py", *args],
+                  capture_output=True,
+                  text=True,
+              )
+
+          valid_cases = [
+              (
+                  ["v1.0.3"],
+                  {
+                      "tag": "v1.0.3",
+                      "version": "1.0.3",
+                      "short_version": "1.0.3",
+                      "bundle_version": "1000003999",
+                      "is_prerelease": False,
+                      "make_latest": "true",
+                      "channel": "stable",
+                  },
+              ),
+              (
+                  ["v1.1.0"],
+                  {
+                      "tag": "v1.1.0",
+                      "version": "1.1.0",
+                      "short_version": "1.1.0",
+                      "bundle_version": "1001000999",
+                      "is_prerelease": False,
+                      "make_latest": "true",
+                      "channel": "stable",
+                  },
+              ),
+              (
+                  ["v1.1.0-beta.1"],
+                  {
+                      "tag": "v1.1.0-beta.1",
+                      "version": "1.1.0-beta.1",
+                      "short_version": "1.1.0",
+                      "bundle_version": "1001000201",
+                      "is_prerelease": True,
+                      "make_latest": "false",
+                      "channel": "beta",
+                  },
+              ),
+              (
+                  ["v1.1.0-alpha.2"],
+                  {
+                      "tag": "v1.1.0-alpha.2",
+                      "version": "1.1.0-alpha.2",
+                      "short_version": "1.1.0",
+                      "bundle_version": "1001000102",
+                      "is_prerelease": True,
+                      "make_latest": "false",
+                      "channel": "alpha",
+                  },
+              ),
+              (
+                  ["v1.1.0-rc.1"],
+                  {
+                      "tag": "v1.1.0-rc.1",
+                      "version": "1.1.0-rc.1",
+                      "short_version": "1.1.0",
+                      "bundle_version": "1001000301",
+                      "is_prerelease": True,
+                      "make_latest": "false",
+                      "channel": "rc",
+                  },
+              ),
+              (
+                  ["--allow-bare", "1.1.0-beta.1"],
+                  {
+                      "tag": "v1.1.0-beta.1",
+                      "version": "1.1.0-beta.1",
+                      "short_version": "1.1.0",
+                      "bundle_version": "1001000201",
+                      "is_prerelease": True,
+                      "make_latest": "false",
+                      "channel": "beta",
+                  },
+              ),
+          ]
+
+          for args, expected in valid_cases:
+              proc = run_parser(args)
+              assert proc.returncode == 0, f"Expected success for {args}, got rc={proc.returncode}: {proc.stderr}"
+              got = json.loads(proc.stdout)
+              assert got == expected, f"Mismatch for {args}: expected={expected}, got={got}"
+
+          ordered_tags = ["v1.0.3", "v1.1.0-alpha.1", "v1.1.0-beta.1", "v1.1.0-beta.2", "v1.1.0-rc.1", "v1.1.0"]
+          bundle_nums = [int(json.loads(run_parser([t]).stdout)["bundle_version"]) for t in ordered_tags]
+          assert bundle_nums == sorted(bundle_nums) and len(set(bundle_nums)) == len(bundle_nums), (
+              f"bundle_version is not strictly monotonic: {list(zip(ordered_tags, bundle_nums))}"
+          )
+
+          gh_out = run_parser(["v1.1.0-beta.1", "--format", "github-output"])
+          assert gh_out.returncode == 0, gh_out.stderr
+          assert "is_prerelease=true" in gh_out.stdout.splitlines()
+          assert "make_latest=false" in gh_out.stdout.splitlines()
+          assert "short_version=1.1.0" in gh_out.stdout.splitlines()
+
+          sh_out = run_parser(["--allow-bare", "--format", "shell", "1.1.0-beta.1"])
+          assert sh_out.returncode == 0, sh_out.stderr
+          assert "TAG='v1.1.0-beta.1'" in sh_out.stdout.splitlines()
+          assert "VERSION='1.1.0-beta.1'" in sh_out.stdout.splitlines()
+
+          invalid_cases = [
+              ["1.1.0"],
+              ["V1.1.0"],
+              ["v1.1"],
+              ["v01.1.0"],
+              ["v1.1.0-beta"],
+              ["v1.1.0-beta.0"],
+              ["v1.1.0-beta.01"],
+              ["v1.1.0-preview.1"],
+              ["v1.1.0-beta.1+build1"],
+              ["v1.1.0-beta.100"],
+              ["v1000.0.0"],
+              [""],
+          ]
+          for args in invalid_cases:
+              proc = run_parser(args)
+              assert proc.returncode != 0, f"Expected failure for invalid tag {args}, got rc=0 stdout={proc.stdout!r}"
+
+          print(f"parse-release-tag.py verified ({len(valid_cases)} valid, {len(invalid_cases)} invalid cases)")
+          '@ | & $py -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Build Windows solution
         shell: pwsh
         run: dotnet build CreditShow.slnx -c Release
@@ -27,8 +164,11 @@ jobs:
         shell: pwsh
         run: dotnet run --project tests/CreditShow.Tests/CreditShow.Tests.csproj -c Release
 
-  macos:
+  macos-build-and-arm64:
     runs-on: macos-latest
+    env:
+      CI_BETA_VERSION: '1.1.0-beta.1'
+      CI_BETA_TAG: 'v1.1.0-beta.1'
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -37,34 +177,64 @@ jobs:
         working-directory: macos
         run: |
           set -o pipefail
-          swift test 2>&1 | tee /tmp/swift-test.log || {
-            grep -E "error:|failed|XCTAssert" /tmp/swift-test.log | head -n 20 | while IFS= read -r line; do
+          mkdir -p ../preview-output
+          swift test 2>&1 | tee ../preview-output/swift-test.log || {
+            (grep -E "error:|failed|XCTAssert" ../preview-output/swift-test.log || true) | head -n 20 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            (grep -v '^[[:space:]]*$' ../preview-output/swift-test.log || true) | tail -n 8 | while IFS= read -r line; do
               echo "::error::${line}"
             done
             exit 1
           }
 
-      - name: Build and package Universal macOS .app
+      - name: Build and package Universal macOS .app once (Beta)
         run: |
-          set -o pipefail
-          bash macos/scripts/package-app.sh --output dist-mac 2>&1 | tee /tmp/mac-build.log || {
-            tail -n 20 /tmp/mac-build.log | while IFS= read -r line; do
+          set -euo pipefail
+          mkdir -p preview-output
+          bash macos/scripts/package-app.sh --version "${CI_BETA_VERSION}" --output dist-mac 2>&1 | tee preview-output/mac-build.log || {
+            (grep -v '^[[:space:]]*$' preview-output/mac-build.log || true) | tail -n 8 | while IFS= read -r line; do
               echo "::error::${line}"
             done
             exit 1
           }
+          ZIP_NAME="CreditShow-${CI_BETA_TAG}-macos-universal.zip"
+          ZIP_PATH="dist-mac/${ZIP_NAME}"
+          if [[ ! -f "$ZIP_PATH" ]]; then
+            echo "::error::Expected Universal ZIP missing: ${ZIP_PATH}"
+            exit 1
+          fi
+          SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
+          printf '%s  %s\n' "$SHA256" "$ZIP_NAME" > dist-mac/sha256.txt
+          echo "Packaged ${ZIP_NAME} (sha256:${SHA256})"
 
-      - name: Run macOS smoke tests and render UI previews
+      - name: Unpack exact ZIP and run ARM64 smoke tests and UI previews
         run: |
-          set -o pipefail
-          bash macos/scripts/smoke-test.sh dist-mac/CreditShow.app preview-output 2>&1 | tee /tmp/mac-smoke.log || {
-            grep -v '^[[:space:]]*$' /tmp/mac-smoke.log | tail -n 8 | while IFS= read -r line; do
+          set -euo pipefail
+          ZIP_NAME="CreditShow-${CI_BETA_TAG}-macos-universal.zip"
+          ZIP_PATH="dist-mac/${ZIP_NAME}"
+          BEFORE_SHA="$(awk '{print $1}' dist-mac/sha256.txt)"
+
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          mkdir -p "$VERIFY_DIR/unpacked" preview-output
+          ditto -xk "$ZIP_PATH" "$VERIFY_DIR/unpacked"
+
+          bash macos/scripts/smoke-test.sh "$VERIFY_DIR/unpacked/CreditShow.app" preview-output --expected-version "${CI_BETA_VERSION}" 2>&1 | tee preview-output/mac-smoke-arm64.log || {
+            (grep -v '^[[:space:]]*$' preview-output/mac-smoke-arm64.log || true) | tail -n 8 | while IFS= read -r line; do
               echo "::error::${line}"
             done
             exit 1
           }
 
-      - name: Upload macOS UI previews and report
+          AFTER_SHA="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
+          if [[ "$BEFORE_SHA" != "$AFTER_SHA" ]]; then
+            echo "::error::Universal ZIP SHA-256 changed after ARM64 smoke tests (before=${BEFORE_SHA}, after=${AFTER_SHA})"
+            exit 1
+          fi
+          echo "Verified ZIP SHA-256 unchanged after ARM64 smoke tests: ${AFTER_SHA}"
+
+      - name: Upload macOS UI previews, report, and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -73,10 +243,76 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Upload macOS Universal app archive
+      - name: Upload macOS Universal app archive and SHA-256
         uses: actions/upload-artifact@v4
         with:
           name: macos-app-universal
-          path: dist-mac/CreditShow-*-macos-universal.zip
+          path: |
+            dist-mac/CreditShow-${{ env.CI_BETA_TAG }}-macos-universal.zip
+            dist-mac/sha256.txt
           if-no-files-found: error
           retention-days: 14
+
+  macos-verify-intel:
+    needs: [macos-build-and-arm64]
+    runs-on: macos-15-intel
+    env:
+      CI_BETA_VERSION: '1.1.0-beta.1'
+      CI_BETA_TAG: 'v1.1.0-beta.1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download exact macOS Universal artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-app-universal
+          path: dist-mac-intel
+
+      - name: Verify SHA-256 and run Intel smoke tests on same ZIP
+        run: |
+          set -euo pipefail
+          mkdir -p preview-output-intel
+          ZIP_NAME="CreditShow-${CI_BETA_TAG}-macos-universal.zip"
+          ZIP_PATH="dist-mac-intel/${ZIP_NAME}"
+          SHA_FILE="dist-mac-intel/sha256.txt"
+
+          if [[ ! -f "$ZIP_PATH" ]] || [[ ! -f "$SHA_FILE" ]]; then
+            echo "::error::Downloaded Universal artifact or sha256.txt missing in dist-mac-intel"
+            exit 1
+          fi
+
+          EXPECTED_SHA="$(awk '{print $1}' "$SHA_FILE")"
+          EXPECTED_NAME="$(awk '{print $2}' "$SHA_FILE")"
+          if [[ "$EXPECTED_NAME" != "$ZIP_NAME" ]]; then
+            echo "::error::sha256.txt target mismatch: expected=${ZIP_NAME}, got=${EXPECTED_NAME}"
+            exit 1
+          fi
+
+          ACTUAL_SHA="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
+          if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "::error::Intel runner SHA-256 mismatch: expected=${EXPECTED_SHA}, actual=${ACTUAL_SHA}"
+            exit 1
+          fi
+          echo "Verified Intel runner artifact SHA-256 matches ARM64 build: ${ACTUAL_SHA}"
+
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          mkdir -p "$VERIFY_DIR/unpacked"
+          ditto -xk "$ZIP_PATH" "$VERIFY_DIR/unpacked"
+
+          bash macos/scripts/smoke-test.sh "$VERIFY_DIR/unpacked/CreditShow.app" preview-output-intel --expected-version "${CI_BETA_VERSION}" --skip-previews 2>&1 | tee preview-output-intel/mac-smoke-intel.log || {
+            (grep -v '^[[:space:]]*$' preview-output-intel/mac-smoke-intel.log || true) | tail -n 8 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          }
+
+      - name: Upload macOS Intel smoke report and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-intel-smoke-report
+          path: preview-output-intel/
+          if-no-files-found: warn
+          retention-days: 30

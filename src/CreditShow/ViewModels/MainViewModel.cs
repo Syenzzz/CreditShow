@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using CreditShow.Controls;
 using CreditShow.Core;
+using CreditShow.Core.Providers;
 using MediaBrush = System.Windows.Media.Brush;
 using MediaColor = System.Windows.Media.Color;
 using WpfOrientation = System.Windows.Controls.Orientation;
@@ -150,6 +151,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private (ServiceId Service, string? GroupId)? _activeDiscKey;
 
     public ObservableCollection<RingDiscItem> Discs { get; } = [];
+    public event Action? DiscsRebuilt;
     public ObservableCollection<ServiceOrderItem> OrderItems { get; } = [];
     public TrayRingSummary TraySummary { get; private set; } = new(null, null, null, TrayRingSeverity.NoData, "CreditShow");
     public event Action<TrayRingSummary>? TraySummaryChanged;
@@ -395,6 +397,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
             }
         }
 
+        // Measure only after inserts, moves and the remaining items' margins have all settled.
+        DiscsRebuilt?.Invoke();
         if (_activeDiscKey is { } activeKey)
         {
             SelectDetail(Discs.FirstOrDefault(disc => disc.Data.Key == activeKey)?.Data);
@@ -460,7 +464,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
         return new RingDiscViewModel
         {
-            Key = (snapshot.Service, group?.Id),
+            Key = (snapshot.Service, snapshot.Service == ServiceId.Antigravity && group is not null
+                ? AntigravityProvider.GetPoolKey(group) : group?.Id),
             Glyph = glyph,
             GlyphBrush = glyphBrush,
             OuterRing = outer,

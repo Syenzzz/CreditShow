@@ -169,6 +169,10 @@ public struct AppVersion: Comparable, Equatable, Hashable, CustomStringConvertib
         return lp.count == rp.count ? 0 : (lp.count < rp.count ? -1 : 1)
     }
 
+    public var isPreRelease: Bool {
+        !(preRelease?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
     public var description: String {
         if let pre = preRelease, !pre.isEmpty {
             return "\(major).\(minor).\(patch)-\(pre)"
@@ -186,6 +190,7 @@ public final class AppUpdater: @unchecked Sendable {
     public static let latestReleaseApiUrl = "https://api.github.com/repos/\(repositoryOwner)/\(repositoryName)/releases/latest"
     public static let latestReleaseManifestUrl = "https://github.com/\(repositoryOwner)/\(repositoryName)/releases/latest/download/latest.json"
     public static let latestReleaseWebUrl = "https://github.com/\(repositoryOwner)/\(repositoryName)/releases/latest"
+    public static let isAutomaticReplacementEnabled = false
 
     private let session: URLSession
     private let apiUrl: String
@@ -222,13 +227,37 @@ public final class AppUpdater: @unchecked Sendable {
         #endif
     }
 
-    public static func currentVersion() -> String {
-        if let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+    public static func currentVersion(infoDictionary: [String: Any]? = Bundle.main.infoDictionary) -> String {
+        if let customRaw = infoDictionary?["CreditShowVersion"] as? String,
+           let parsed = AppVersion.parse(customRaw)
+        {
+            return parsed.description
+        }
+        if let raw = infoDictionary?["CFBundleShortVersionString"] as? String,
            let parsed = AppVersion.parse(raw)
         {
             return parsed.description
         }
         return "1.0.3"
+    }
+
+    public static func trustedReleasePageUrl(_ raw: String?) -> URL {
+        let fallback = URL(string: latestReleaseWebUrl)!
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: trimmed),
+              url.scheme?.caseInsensitiveCompare("https") == .orderedSame,
+              url.host?.caseInsensitiveCompare("github.com") == .orderedSame
+        else {
+            return fallback
+        }
+        let expectedPrefix = "/\(repositoryOwner)/\(repositoryName)/releases"
+        let path = url.path
+        if path.caseInsensitiveCompare(expectedPrefix) == .orderedSame
+            || path.lowercased().hasPrefix(expectedPrefix.lowercased() + "/")
+        {
+            return url
+        }
+        return fallback
     }
 
     public static func isNewerVersion(current: String, candidate: String) -> Bool {
@@ -307,7 +336,8 @@ public final class AppUpdater: @unchecked Sendable {
                   (200..<300).contains(http.statusCode),
                   let finalUrl = http.url,
                   let tag = Self.extractTagFromReleaseUrl(finalUrl),
-                  let remoteVer = AppVersion.parse(tag)
+                  let remoteVer = AppVersion.parse(tag),
+                  !remoteVer.isPreRelease
             else {
                 return UpdateCheckResult(status: .upToDate, currentVersion: current.description)
             }
@@ -317,7 +347,7 @@ public final class AppUpdater: @unchecked Sendable {
                 version: remoteVer.description,
                 title: "CreditShow \(tag)",
                 releaseNotes: "",
-                releasePageUrl: finalUrl.absoluteString,
+                releasePageUrl: Self.trustedReleasePageUrl(finalUrl.absoluteString).absoluteString,
                 downloadUrl: nil,
                 assetName: nil,
                 assetSizeBytes: nil,
@@ -347,7 +377,8 @@ public final class AppUpdater: @unchecked Sendable {
             return nil
         }
         guard let tagName = JsonObjectHelper.string(root, keys: ["tag_name"])?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let parsed = AppVersion.parse(tagName)
+              let parsed = AppVersion.parse(tagName),
+              !parsed.isPreRelease
         else {
             return nil
         }
@@ -355,8 +386,9 @@ public final class AppUpdater: @unchecked Sendable {
         let title = JsonObjectHelper.string(root, keys: ["name"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "CreditShow \(tagName)"
         let body = (root["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let encodedTag = tagName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? tagName
-        let htmlUrl = JsonObjectHelper.string(root, keys: ["html_url"])?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawHtmlUrl = JsonObjectHelper.string(root, keys: ["html_url"])?.trimmingCharacters(in: .whitespacesAndNewlines)
             ?? "\(repositoryUrl)/releases/tag/\(encodedTag)"
+        let htmlUrl = trustedReleasePageUrl(rawHtmlUrl).absoluteString
         let publishedAt = JsonObjectHelper.timestamp(root, keys: ["published_at"])
 
         let selected = selectBestMacZipAsset(root: root, arch: arch)
@@ -540,6 +572,14 @@ public final class AppUpdater: @unchecked Sendable {
         targetAppBundlePath: String,
         progress: (@Sendable (UpdateDownloadProgress) -> Void)? = nil
     ) async throws -> PreparedMacUpdate {
+        guard Self.isAutomaticReplacementEnabled else {
+            throw NSError(
+                domain: "AppUpdater",
+                code: 20,
+                userInfo: [NSLocalizedDescriptionKey: "当前 macOS 版本仅支持前往 GitHub 发布页手动下载安装，已禁用自动下载替换。"]
+            )
+        }
+
         guard let urlStr = release.downloadUrl,
               let downloadUrl = URL(string: urlStr),
               downloadUrl.scheme?.caseInsensitiveCompare("https") == .orderedSame
@@ -599,6 +639,14 @@ public final class AppUpdater: @unchecked Sendable {
     }
 
     public static func launchPreparedUpdate(_ prepared: PreparedMacUpdate, currentPid: Int32 = ProcessInfo.processInfo.processIdentifier) throws {
+        guard isAutomaticReplacementEnabled else {
+            throw NSError(
+                domain: "AppUpdater",
+                code: 21,
+                userInfo: [NSLocalizedDescriptionKey: "当前 macOS 版本已禁用自动替换重启，请前往 GitHub 发布页手动安装。"]
+            )
+        }
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = [
@@ -682,58 +730,26 @@ public final class AppUpdater: @unchecked Sendable {
     }
 
     public static func writeApplyUpdateScript(to url: URL) throws {
+        guard isAutomaticReplacementEnabled else {
+            throw NSError(
+                domain: "AppUpdater",
+                code: 22,
+                userInfo: [NSLocalizedDescriptionKey: "当前 macOS 版本已禁用自动替换脚本。"]
+            )
+        }
         let script = """
         #!/bin/sh
         set -eu
-        OLD_PID="$1"
-        SOURCE_APP="$2"
-        TARGET_APP="$3"
-        CLEANUP_DIR="$4"
-
-        if [ -n "$OLD_PID" ] && [ "$OLD_PID" -gt 0 ] 2>/dev/null; then
-          i=0
-          while [ "$i" -lt 100 ]; do
-            if ! kill -0 "$OLD_PID" 2>/dev/null; then
-              break
-            fi
-            sleep 0.2
-            i=$((i + 1))
-          done
-        fi
-
-        sleep 0.35
-
-        BACKUP_APP="${TARGET_APP}.backup.$$"
-        if [ -e "$TARGET_APP" ]; then
-          mv "$TARGET_APP" "$BACKUP_APP"
-        fi
-
-        if /usr/bin/ditto "$SOURCE_APP" "$TARGET_APP"; then
-          rm -rf "$BACKUP_APP"
-        else
-          if [ -e "$BACKUP_APP" ]; then
-            rm -rf "$TARGET_APP" 2>/dev/null || true
-            mv "$BACKUP_APP" "$TARGET_APP" || true
-          fi
-          exit 1
-        fi
-
-        chmod +x "$TARGET_APP/Contents/MacOS/"* 2>/dev/null || true
-        xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
-
-        /usr/bin/open -n "$TARGET_APP" || true
-
-        if [ -n "$CLEANUP_DIR" ] && [ -d "$CLEANUP_DIR" ]; then
-          rm -rf "$CLEANUP_DIR" 2>/dev/null || true
-        fi
+        echo "Automatic in-place replacement is disabled in this build." >&2
+        exit 1
         """
         try AtomicJsonStore.saveRawUtf8(script, to: url)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
     }
 
     private static func buildCheckResult(current: AppVersion, release: ReleaseUpdateInfo?) -> UpdateCheckResult {
-        guard let release, let remote = AppVersion.parse(release.version) else {
-            return UpdateCheckResult(status: .upToDate, currentVersion: current.description, release: release)
+        guard let release, let remote = AppVersion.parse(release.version), !remote.isPreRelease else {
+            return UpdateCheckResult(status: .upToDate, currentVersion: current.description)
         }
         return UpdateCheckResult(
             status: remote > current ? .updateAvailable : .upToDate,

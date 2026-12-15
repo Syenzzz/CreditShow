@@ -61,6 +61,36 @@ final class LiquidGlassView: NSView {
         }
     }
 
+    func interactiveBodyPath() -> CGPath {
+        let w = Double(bounds.width)
+        let h = Double(bounds.height)
+        let body = Self.computeMorphBodyRect(
+            totalWidth: w,
+            totalHeight: h,
+            edge: state.edge,
+            collapse: state.collapse,
+            wallAnchor: state.wallAnchor
+        )
+        let effectiveAdhesion = state.edge != .none ? QuotaMath.clamp(state.adhesion, min: 0.0, max: 1.04) : 0.0
+        if !state.allowWallClip && effectiveAdhesion <= 0.002 && state.wallTether <= 0.002 && state.collapse >= 0.90 {
+            let center = CGPoint(x: body.midX, y: body.midY)
+            let radius = Double(min(body.width, body.height)) * 0.5
+            let orbRect = CGRect(x: Double(center.x) - radius, y: Double(center.y) - radius, width: radius * 2.0, height: radius * 2.0)
+            return CGPath(ellipseIn: orbRect, transform: nil)
+        }
+        return buildLiquidShape(
+            body: body,
+            edge: state.edge,
+            adhesion: effectiveAdhesion,
+            pull: state.pullStretch,
+            wallTether: state.wallTether
+        )
+    }
+
+    func containsInteractivePoint(_ pointInSurface: CGPoint) -> Bool {
+        interactiveBodyPath().contains(pointInSurface)
+    }
+
     static func computeMorphBodyRect(
         totalWidth: Double,
         totalHeight: Double,

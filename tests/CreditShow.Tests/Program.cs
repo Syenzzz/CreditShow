@@ -117,8 +117,32 @@ await RunTest("Codex missing duration stays Custom and sign-out / apiKey map acc
 
     var apiKey = CodexProvider.ParseExchange(new CodexRpcExchangeResult("""{"account":{"type":"apiKey"},"requiresOpenaiAuth":false}""", null, null, "not supported"), baseNow);
     AssertEqual(ProviderState.Unavailable, apiKey.State, "api key");
+    var subscription = CodexProvider.ParseRateLimitsJson(ReadFixture("codex-used-28.json"), capturedAtUtc: baseNow);
+    var switched = RefreshCoordinator.MergeSnapshot(subscription, apiKey, baseNow);
+    AssertEqual(ProviderState.Unavailable, switched.State, "API key replaces prior subscription");
+    Assert(!switched.HasQuotaData && switched.CapturedAtUtc is null, "old subscription quota cleared");
     return Task.CompletedTask;
 });
+
+await RunTest("Distinct Antigravity pools with the same group name keep their rings and detail selection across refreshes", () =>
+    RunOnStaAsync(() =>
+    {
+        var snapshot = AntigravityProvider.ParseUsageJson("""
+            {"groups":[
+                {"name":"Gemini","buckets":[{"id":"a","window":"5h","remaining_percent":80}]},
+                {"name":"Gemini","buckets":[{"id":"b","window":"5h","remaining_percent":15}]}
+            ]}
+            """, baseNow);
+        var vm = new MainViewModel([ServiceId.Antigravity], () => baseNow);
+        vm.UpdateSnapshot(snapshot);
+        AssertEqual(2, vm.Discs.Count, "separate pools");
+        var selected = vm.Discs[1];
+        vm.SelectDetail(selected.Data);
+        vm.UpdateSnapshot(snapshot with { Groups = snapshot.Groups.Reverse().ToArray() });
+        Assert(ReferenceEquals(selected, vm.Discs[0]), "existing ring follows its pool");
+        Assert(ReferenceEquals(vm.ActiveDetail, selected.Data.Detail), "selection follows its pool");
+        AssertEqual(0.15, vm.TraySummary.MinFiveHourFraction, "both pools contribute to tray");
+    }));
 
 await RunTest("Antigravity parses command.data.groups, deduplicates shared buckets, filters 1970 reset placeholder", () =>
 {
@@ -567,6 +591,62 @@ await RunTest("WindowPlacementHelper snaps to screen edges with edge gap, suppor
     AssertEqual(DockEdge.Top, prevEnter, "preview enters top");
     var (prevHold, _) = WindowPlacementHelper.DetectPreviewEdge(960, WindowPlacementHelper.DockCardWidth / 2.0 + WindowPlacementHelper.VerticalEdgeSnapThreshold + 8, WindowPlacementHelper.DockCardWidth, DockEdge.Top, [primary], primary);
     AssertEqual(DockEdge.Top, prevHold, "preview holds top inside hysteresis band");
+    return Task.CompletedTask;
+});
+
+await RunTest("The animation clock ignores duplicate composition frames and preserves high refresh intervals", () =>
+{
+    var clock = new AnimationFrameClock();
+    clock.Start();
+    var start = TimeSpan.FromSeconds(1);
+    clock.TryAdvance(start, out _);
+    Assert(!clock.TryAdvance(start, out _), "duplicate frame skipped");
+    Assert(clock.TryAdvance(start + TimeSpan.FromMilliseconds(3), out var dt), "next frame is processed");
+    AssertEqual(0.003, dt, "3 ms frame interval");
+    Assert(clock.TryAdvance(start + TimeSpan.FromSeconds(5), out dt) && dt is > 0 and < 0.1, "bounded step after suspension");
+    return Task.CompletedTask;
+});
+
+await RunTest("Dock spring covers the same distance in the same time at different refresh rates", () =>
+{
+    static (double Position, double Speed) Sample(int fps)
+    {
+        double position = 0, speed = 0;
+        for (var i = 0; i < fps / 6; i++)
+        {
+            DockMotion.StepSpring(ref position, ref speed, 1000, 370, 32, 1.0 / fps);
+        }
+        return (position, speed);
+    }
+
+    var reference = Sample(60);
+    Assert(reference.Position is > 850 and < 1000 && reference.Speed > 0, "approaching dock after 1/6 second");
+    foreach (var fps in new[] { 30, 120, 144, 240 })
+    {
+        var sample = Sample(fps);
+        Assert(Math.Abs(sample.Position - reference.Position) < 0.1, $"position at {fps} Hz: {sample.Position}");
+        Assert(Math.Abs(sample.Speed - reference.Speed) < 1, $"velocity at {fps} Hz: {sample.Speed}");
+    }
+    return Task.CompletedTask;
+});
+
+await RunTest("Reversing drag direction does not rotate the stretched orb through a quarter turn", () =>
+{
+    AssertEqual(0.0, DockMotion.LerpAxisDegrees(0, 180, 0.5), "reversal keeps the same axis");
+    AssertEqual(540.0, DockMotion.LerpAxisDegrees(530, -170, 0.5), "short turn after multiple revolutions");
+    return Task.CompletedTask;
+});
+
+await RunTest("Releasing over a previewed edge keeps the dock on that edge, including corners and hysteresis", () =>
+{
+    var area = new RectBounds(0, 0, 1920, 1080);
+    foreach (var (x, y, expected) in new[] { (960, 110, DockEdge.Top), (22, 22, DockEdge.Top), (1898, 1058, DockEdge.Bottom) })
+    {
+        var preview = WindowPlacementHelper.DetectPreviewEdge(x, y, LiquidGlassSurface.OrbDiameter, expected, [area], area);
+        AssertEqual(expected, preview.Edge, "preview held");
+        var result = WindowPlacementHelper.SnapAfterDragOriented(x, y, 100, 158, 158, 100, true, true, [area], area, preview.Edge);
+        AssertEqual(preview.Edge, result.Edge, $"release at ({x}, {y})");
+    }
     return Task.CompletedTask;
 });
 
@@ -1862,6 +1942,23 @@ await RunTest("Detail popup normalizes embedded newlines from parsed Antigravity
     });
 });
 
+await RunTest("Removing the first service leaves the same dock size as starting with just the remaining service", () =>
+    RunOnStaAsync(() =>
+    {
+        var vm = new MainViewModel(clock: () => baseNow);
+        vm.UpdateSnapshots([new ProviderSnapshot { Service = ServiceId.Codex }, new ProviderSnapshot { Service = ServiceId.Antigravity }]);
+        var window = new MainWindow(vm, new AppSettings(), _ => { }, () => Task.CompletedTask, (_, _) => { }, _ => { }, () => { }, _ => Task.CompletedTask);
+        foreach (var edge in new[] { DockEdge.Right, DockEdge.Top })
+        {
+            vm.SetDisplayFilter([ServiceId.Codex, ServiceId.Antigravity]);
+            window.ApplyDockChrome(edge);
+            vm.SetDisplayFilter([ServiceId.Antigravity]);
+            var afterRemoval = (window.Width, window.Height);
+            window.ApplyDockChrome(edge);
+            AssertEqual((window.Width, window.Height), afterRemoval, $"single ring size on {edge}");
+        }
+    }));
+
 await RunTest("Custom service order normalizes, persists across JSON/visibility toggles, updates MainViewModel discs before move notification, and replaces topmost/hide menu entries", async () =>
 {
     var ordered = new AppSettings().WithServiceOrder([ServiceId.Claude, ServiceId.Claude, ServiceId.Antigravity]);
@@ -1923,11 +2020,12 @@ await RunTest("Custom service order normalizes, persists across JSON/visibility 
         };
 
         IReadOnlyList<ServiceId>? callbackOrder = null;
+        var savedOrders = new List<AppSettings>();
         MainWindow? window = null;
         window = new MainWindow(
             vm,
             currentSettings,
-            s => currentSettings = s,
+            savedOrders.Add,
             () => Task.CompletedTask,
             (_, _) => { },
             _ => { },
@@ -1982,7 +2080,14 @@ await RunTest("Custom service order normalizes, persists across JSON/visibility 
         var stride = slot1.TranslatePoint(new System.Windows.Point(0, 0), itemsControl).Y
             - slot0.TranslatePoint(new System.Windows.Point(0, 0), itemsControl).Y;
         var halfRow = slot1.ActualHeight / 2.0;
+        double RowTop(int index)
+        {
+            var container = itemsControl.ItemContainerGenerator.ContainerFromIndex(index);
+            var row = (System.Windows.FrameworkElement)System.Windows.Media.VisualTreeHelper.GetChild(container, 0);
+            return row.TranslatePoint(new System.Windows.Point(), itemsControl).Y;
+        }
 
+        var initialCodexTop = RowTop(0);
         Assert(window.BeginOrderDrag(ServiceId.Antigravity, stride + halfRow), "begin drag on Antigravity");
         window.UpdateOrderDrag(halfRow - 2.0);
         Assert(callbackOrder is not null && callbackOrder.SequenceEqual([ServiceId.Antigravity, ServiceId.Codex, ServiceId.Claude]), "dragging Antigravity upward moves it first");
@@ -1990,13 +2095,25 @@ await RunTest("Custom service order normalizes, persists across JSON/visibility 
         AssertEqual(0.0, observedFirstTopMarginOnLastMove, "new first disc top margin already updated during CollectionChanged");
         AssertEqual(System.Windows.Visibility.Collapsed, observedFirstDividerOnLastMove, "new first disc divider already collapsed during CollectionChanged");
         Assert(ReferenceEquals(trackedItem, vm.OrderItems[0]), "OrderItems moves existing instance in place");
-        Assert(currentSettings.GetNormalizedServiceOrder().SequenceEqual([ServiceId.Antigravity, ServiceId.Codex, ServiceId.Claude]), "settings updated and saved");
+        Assert(window.CurrentSettings.GetNormalizedServiceOrder().SequenceEqual([ServiceId.Antigravity, ServiceId.Codex, ServiceId.Claude]), "settings updated during drag");
 
         var slot2Center = slot2.TranslatePoint(new System.Windows.Point(0, 0), itemsControl).Y + halfRow;
+        var movingCodexTop = RowTop(1);
         window.UpdateOrderDrag(slot2Center);
+        if (System.Windows.SystemParameters.ClientAreaAnimation)
+        {
+            Assert(Math.Abs(movingCodexTop - initialCodexTop) < 0.5, "slide begins at original visual position");
+            Assert(Math.Abs(RowTop(0) - movingCodexTop) < 0.5, "reversal before next frame preserves visual position");
+        }
         Assert(vm.ServiceOrder.SequenceEqual([ServiceId.Codex, ServiceId.Claude, ServiceId.Antigravity]), "continuous drag moves Antigravity to last slot");
+        AssertEqual(0, savedOrders.Count, "no disk writes during drag");
         window.EndOrderRowDrag(animateSettle: false, releaseCapture: true);
         Assert(vm.OrderItems.All(item => !item.IsDragging), "dragging flag cleared on release");
+        Assert(savedOrders.Single().GetNormalizedServiceOrder().SequenceEqual(vm.ServiceOrder), "only final order saved");
+        Assert(window.BeginOrderDrag(ServiceId.Codex, halfRow), "begin another drag");
+        window.UpdateOrderDrag(halfRow + 5);
+        window.EndOrderRowDrag(animateSettle: false, releaseCapture: false);
+        AssertEqual(1, savedOrders.Count, "no save when order did not change");
 
         window.SyncServiceMenuItems(vm.ServiceOrder, vm.VisibleServices);
         var topThree = menu.Items.Cast<object>().Take(3).Cast<System.Windows.Controls.MenuItem>().Select(m => m.Header?.ToString()).ToList();
@@ -2046,7 +2163,7 @@ await RunTest("Antigravity missing CLI guidance differentiates desktop App insta
         await RunOnStaAsync(() =>
         {
             var vm = new MainViewModel(visibleServices: [ServiceId.Antigravity], clock: () => baseNow, timeZoneProvider: () => cst);
-            vm.UpdateSnapshot(withAppSnap);
+            vm.UpdateSnapshot(RefreshCoordinator.MergeSnapshot(okSnap, withAppSnap, baseNow));
             var missingDetail = vm.Discs.Single().Data.Detail;
             Assert(missingDetail.CanInstallAntigravityCli, "missing agy enables install actions");
             AssertEqual(System.Windows.Visibility.Visible, missingDetail.AntigravityInstallVisibility, "missing agy shows install actions");
@@ -2117,6 +2234,278 @@ await RunTest("Windows AppUpdater ignores macOS zip assets and bridge detector r
     Assert(ClaudeStatusLineBridge.IsBridgeCommand("'/Applications/CreditShow.app/Contents/MacOS/CreditShowStatusLineBridge'"), "macOS native bridge recognized");
     Assert(ClaudeStatusLineBridge.IsBridgeCommand("'/opt/creditshow/CreditShow.StatusLineBridge'"), "unix bridge recognized");
     AssertEqual("curl -fsSL https://antigravity.google/cli/install.sh | bash", AntigravityProvider.MacOsInstallCommand, "macOS agy install command");
+    return Task.CompletedTask;
+});
+
+await RunTest("Shared fixture: updater-stable-filter covers prerelease filtering, corrupt manifest + API 403/429 + beta web redirect, stable upgrade, draft, and SemVer", async () =>
+{
+    var sharedDir = Path.Combine(AppContext.BaseDirectory, "SharedFixtures");
+    var fixturePath = Path.Combine(sharedDir, "updater-stable-filter.json");
+    Assert(File.Exists(fixturePath), $"missing shared fixture: {fixturePath}");
+    using var doc = JsonDocument.Parse(File.ReadAllText(fixturePath, Encoding.UTF8));
+    var root = doc.RootElement;
+
+    foreach (var cmp in root.GetProperty("semverComparisons").EnumerateArray())
+    {
+        var current = cmp.GetProperty("current").GetString()!;
+        var candidate = cmp.GetProperty("candidate").GetString()!;
+        var expectedNewer = cmp.GetProperty("expectedNewer").GetBoolean();
+        AssertEqual(expectedNewer, AppUpdater.IsNewerVersion(current, candidate), $"semver {current} -> {candidate}");
+    }
+
+    static HttpResponseMessage BuildMockResponse(JsonElement spec)
+    {
+        var statusCode = (HttpStatusCode)spec.GetProperty("statusCode").GetInt32();
+        var msg = new HttpResponseMessage(statusCode);
+        if (spec.TryGetProperty("finalUrl", out var finalUrlEl) && finalUrlEl.ValueKind == JsonValueKind.String)
+        {
+            var finalUrl = finalUrlEl.GetString();
+            if (!string.IsNullOrWhiteSpace(finalUrl))
+            {
+                msg.RequestMessage = new HttpRequestMessage(HttpMethod.Get, finalUrl);
+            }
+        }
+
+        if (spec.TryGetProperty("bodyText", out var bodyTextEl) && bodyTextEl.ValueKind == JsonValueKind.String)
+        {
+            msg.Content = new StringContent(bodyTextEl.GetString()!, Encoding.UTF8, "text/plain");
+        }
+        else if (spec.TryGetProperty("bodyJson", out var bodyJsonEl) && bodyJsonEl.ValueKind != JsonValueKind.Null)
+        {
+            msg.Content = new StringContent(bodyJsonEl.GetRawText(), Encoding.UTF8, "application/json");
+        }
+        else
+        {
+            msg.Content = new StringContent(string.Empty, Encoding.UTF8, "text/plain");
+        }
+
+        return msg;
+    }
+
+    var caseCount = 0;
+    foreach (var testCase in root.GetProperty("cases").EnumerateArray())
+    {
+        caseCount++;
+        var id = testCase.GetProperty("id").GetString()!;
+        var currentVersion = testCase.GetProperty("currentVersion").GetString()!;
+        var manifestSpec = testCase.GetProperty("manifest").Clone();
+        var apiSpec = testCase.GetProperty("api").Clone();
+        var webSpec = testCase.GetProperty("webRedirect").Clone();
+
+        using var httpClient = new HttpClient(new StubHttpHandler(req =>
+        {
+            var url = req.RequestUri!.AbsoluteUri;
+            if (url.Equals(AppUpdater.LatestReleaseManifestUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                return BuildMockResponse(manifestSpec);
+            }
+
+            if (url.Equals(AppUpdater.LatestReleaseApiUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                return BuildMockResponse(apiSpec);
+            }
+
+            if (url.Equals(AppUpdater.LatestReleaseWebUrl, StringComparison.OrdinalIgnoreCase))
+            {
+                return BuildMockResponse(webSpec);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        }));
+
+        var updater = new AppUpdater(httpClient);
+        var result = await updater.CheckForUpdatesAsync(currentVersion);
+        var expectedStatus = testCase.GetProperty("expectedStatus").GetString()! switch
+        {
+            "upToDate" => UpdateCheckStatus.UpToDate,
+            "updateAvailable" => UpdateCheckStatus.UpdateAvailable,
+            "failed" => UpdateCheckStatus.Failed,
+            var other => throw new InvalidOperationException($"Unknown expectedStatus: {other}")
+        };
+
+        AssertEqual(expectedStatus, result.Status, $"[{id}] status");
+
+        var expectedTagEl = testCase.GetProperty("expectedTag");
+        var expectedTag = expectedTagEl.ValueKind == JsonValueKind.String ? expectedTagEl.GetString() : null;
+        AssertEqual(expectedTag, result.Release?.TagName, $"[{id}] release tag");
+
+        var expectedVerEl = testCase.GetProperty("expectedVersion");
+        var expectedVer = expectedVerEl.ValueKind == JsonValueKind.String ? expectedVerEl.GetString() : null;
+        AssertEqual(expectedVer, result.Release?.Version, $"[{id}] release version");
+    }
+
+    Assert(caseCount >= 11, $"expected at least 11 updater filter cases, got {caseCount}");
+});
+
+await RunTest("Shared fixture: antigravity-pool-and-filter validates poolKey deduplication, shared-pool merge, Claude/GPT filtering, and unaffected standalone Claude", async () =>
+{
+    var sharedDir = Path.Combine(AppContext.BaseDirectory, "SharedFixtures");
+    var fixturePath = Path.Combine(sharedDir, "antigravity-pool-and-filter.json");
+    Assert(File.Exists(fixturePath), $"missing shared fixture: {fixturePath}");
+    using var doc = JsonDocument.Parse(File.ReadAllText(fixturePath, Encoding.UTF8));
+    var root = doc.RootElement;
+    var capturedAt = DateTimeOffset.Parse(root.GetProperty("capturedAtUtc").GetString()!, System.Globalization.CultureInfo.InvariantCulture);
+
+    // 1. Same-name distinct pools stay distinct with distinct poolKeys
+    var distinctSec = root.GetProperty("sameNameDistinctPools");
+    var distinctSnap = AntigravityProvider.ParseUsageJson(distinctSec.GetProperty("usageJson").GetRawText(), capturedAt);
+    var expectedDistinctKeys = distinctSec.GetProperty("expectedPoolKeys").EnumerateArray().Select(e => e.GetString()!).ToArray();
+    var actualDistinctKeys = distinctSnap.Groups.Select(AntigravityProvider.GetPoolKey).ToArray();
+    Assert(expectedDistinctKeys.SequenceEqual(actualDistinctKeys), $"distinct pool keys mismatch: {string.Join(", ", actualDistinctKeys)}");
+
+    // 2. Shared pool merges out-of-order buckets, keeps non-bucket id fallback, and ViewModel filters out Antigravity Claude/GPT groups
+    var mergeSec = root.GetProperty("sharedPoolMergeAndFilter");
+    var mergeSnap = AntigravityProvider.ParseUsageJson(mergeSec.GetProperty("usageJson").GetRawText(), capturedAt);
+    var expectedParsedKeys = mergeSec.GetProperty("expectedParsedPoolKeys").EnumerateArray().Select(e => e.GetString()!).ToArray();
+    var actualParsedKeys = mergeSnap.Groups.Select(AntigravityProvider.GetPoolKey).ToArray();
+    Assert(expectedParsedKeys.SequenceEqual(actualParsedKeys), $"parsed pool keys mismatch: {string.Join(", ", actualParsedKeys)}");
+    AssertEqual(mergeSec.GetProperty("expectedMergedGroupName").GetString()!, mergeSnap.Groups[0].Name, "merged shared pool name");
+    AssertEqual(mergeSec.GetProperty("expectedMergedWindowCount").GetInt32(), mergeSnap.Groups[0].Windows.Count, "merged shared pool window count");
+
+    // 3. Standalone Claude stays completely intact
+    var claudeSec = root.GetProperty("standaloneClaude");
+    var tmp = CreateTempDir();
+    try
+    {
+        var paths = new CreditShowPaths(
+            Path.Combine(tmp, "data"),
+            Path.Combine(tmp, "settings.json"),
+            Path.Combine(tmp, ".claude.json"));
+        File.WriteAllText(paths.ClaudeUserStatePath, claudeSec.GetProperty("userStateJson").GetRawText(), Encoding.UTF8);
+        File.WriteAllText(paths.ClaudeSettingsPath, """{"statusLine":{"type":"command","command":"CreditShow.StatusLineBridge.exe"}}""", Encoding.UTF8);
+        ClaudeStatusLineBridge.CaptureFromStdinBytes(
+            Encoding.UTF8.GetBytes(claudeSec.GetProperty("statusLinePayloadJson").GetRawText()),
+            paths,
+            capturedAt,
+            "shared-session");
+        var claudeSnap = new ClaudeProvider(paths, () => "shared-session", () => cst).ReadSnapshot(capturedAt.AddMinutes(1));
+        AssertEqual(ProviderState.Ok, claudeSnap.State, "standalone Claude state");
+        AssertEqual(
+            claudeSec.GetProperty("expectedFiveHourText").GetString()!,
+            QuotaMath.FormatCell(claudeSnap.Groups[0].Windows.Single(w => w.WindowKind == QuotaWindowKind.FiveHour), claudeSnap.CapturedAtUtc, capturedAt.AddMinutes(1)).Text,
+            "standalone Claude 5h");
+        AssertEqual(
+            claudeSec.GetProperty("expectedSevenDayText").GetString()!,
+            QuotaMath.FormatCell(claudeSnap.Groups[0].Windows.Single(w => w.WindowKind == QuotaWindowKind.SevenDay), claudeSnap.CapturedAtUtc, capturedAt.AddMinutes(1)).Text,
+            "standalone Claude 7d");
+
+        var expectedDisplayedKeys = mergeSec.GetProperty("expectedDisplayedPoolKeys").EnumerateArray().Select(e => e.GetString()!).ToArray();
+        var expectedExcludedKeys = mergeSec.GetProperty("expectedExcludedPoolKeys").EnumerateArray().Select(e => e.GetString()!).ToArray();
+        var expectedAgyMin5h = mergeSec.GetProperty("expectedAntigravityMinFiveHourFraction").GetDouble();
+        var expectedDistinctMin5h = distinctSec.GetProperty("expectedMinFiveHourFraction").GetDouble();
+
+        await RunOnStaAsync(() =>
+        {
+            var distinctVm = new MainViewModel([ServiceId.Antigravity], () => capturedAt, () => cst);
+            distinctVm.UpdateSnapshot(distinctSnap);
+            AssertEqual(2, distinctVm.Discs.Count, "distinct same-name pools produce 2 discs");
+            Assert(Math.Abs((distinctVm.TraySummary.MinFiveHourFraction ?? -1) - expectedDistinctMin5h) < 0.001, "distinct pools min 5h");
+
+            var vm = new MainViewModel([ServiceId.Antigravity, ServiceId.Claude], () => capturedAt.AddMinutes(1), () => cst);
+            vm.UpdateSnapshots([mergeSnap, claudeSnap]);
+
+            var agyDiscKeys = vm.Discs
+                .Where(d => d.Data.Key.Service == ServiceId.Antigravity)
+                .Select(d => d.Data.Key.GroupId!)
+                .ToArray();
+            Assert(expectedDisplayedKeys.SequenceEqual(agyDiscKeys), $"displayed Antigravity keys mismatch: {string.Join(", ", agyDiscKeys)}");
+            foreach (var excludedKey in expectedExcludedKeys)
+            {
+                Assert(!agyDiscKeys.Contains(excludedKey, StringComparer.OrdinalIgnoreCase), $"excluded Antigravity key must stay hidden: {excludedKey}");
+            }
+
+            var claudeDiscs = vm.Discs.Where(d => d.Data.Key.Service == ServiceId.Claude).ToArray();
+            AssertEqual(1, claudeDiscs.Length, "standalone Claude disc remains visible");
+            AssertEqual("70%", claudeDiscs[0].Data.Detail.Windows.Single(w => w.Label == "5 小时限额").ValueText, "standalone Claude detail 5h");
+            Assert(Math.Abs((vm.TraySummary.MinFiveHourFraction ?? -1) - expectedAgyMin5h) < 0.001,
+                $"tray min 5h should reflect visible Gemini (0.64) rather than hidden Claude/GPT pools, got {vm.TraySummary.MinFiveHourFraction}");
+        });
+    }
+    finally
+    {
+        Directory.Delete(tmp, recursive: true);
+    }
+});
+
+await RunTest("Shared fixture: placement-multiscreen validates previewEdge snapping and negative-Y / negative-X secondary screens", () =>
+{
+    var sharedDir = Path.Combine(AppContext.BaseDirectory, "SharedFixtures");
+    var fixturePath = Path.Combine(sharedDir, "placement-multiscreen.json");
+    Assert(File.Exists(fixturePath), $"missing shared fixture: {fixturePath}");
+    using var doc = JsonDocument.Parse(File.ReadAllText(fixturePath, Encoding.UTF8));
+    var root = doc.RootElement;
+
+    static RectBounds ReadRect(JsonElement el) => new(
+        el.GetProperty("left").GetDouble(),
+        el.GetProperty("top").GetDouble(),
+        el.GetProperty("width").GetDouble(),
+        el.GetProperty("height").GetDouble());
+
+    static DockEdge ParseEdge(string raw) => raw switch
+    {
+        "none" => DockEdge.None,
+        "left" => DockEdge.Left,
+        "right" => DockEdge.Right,
+        "top" => DockEdge.Top,
+        "bottom" => DockEdge.Bottom,
+        _ => throw new InvalidOperationException($"Unknown edge: {raw}")
+    };
+
+    var areasObj = root.GetProperty("workAreas");
+    var areasByKey = new Dictionary<string, RectBounds>(StringComparer.Ordinal);
+    foreach (var prop in areasObj.EnumerateObject())
+    {
+        areasByKey[prop.Name] = ReadRect(prop.Value);
+    }
+
+    var primary = areasByKey["primary"];
+    var allAreas = new[] { areasByKey["primary"], areasByKey["upperNegativeY"], areasByKey["leftNegativeX"] };
+    var geom = root.GetProperty("windowGeometry");
+    var vW = geom.GetProperty("verticalWidth").GetDouble();
+    var vH = geom.GetProperty("verticalHeight").GetDouble();
+    var hW = geom.GetProperty("horizontalWidth").GetDouble();
+    var hH = geom.GetProperty("horizontalHeight").GetDouble();
+    var bodyThickness = geom.GetProperty("bodyThickness").GetDouble();
+
+    foreach (var c in root.GetProperty("dragPreviewCases").EnumerateArray())
+    {
+        var id = c.GetProperty("id").GetString()!;
+        var cx = c.GetProperty("centerX").GetDouble();
+        var cy = c.GetProperty("centerY").GetDouble();
+        var currentPreview = ParseEdge(c.GetProperty("currentPreview").GetString()!);
+        var currentlyHorizontal = c.GetProperty("currentlyHorizontal").GetBoolean();
+        var snapToEdge = c.GetProperty("snapToEdge").GetBoolean();
+
+        var preview = WindowPlacementHelper.DetectPreviewEdge(cx, cy, bodyThickness, currentPreview, allAreas, primary);
+        AssertEqual(ParseEdge(c.GetProperty("expectedPreviewEdge").GetString()!), preview.Edge, $"[{id}] preview edge");
+        Assert(Math.Abs(preview.Distance - c.GetProperty("expectedPreviewDistance").GetDouble()) < 0.01, $"[{id}] preview distance got {preview.Distance}");
+
+        var snapped = WindowPlacementHelper.SnapAfterDragOriented(
+            cx, cy, vW, vH, hW, hH, snapToEdge, currentlyHorizontal, allAreas, primary, preview.Edge);
+        AssertEqual(ParseEdge(c.GetProperty("expectedSnapEdge").GetString()!), snapped.Edge, $"[{id}] snap edge");
+        AssertEqual(c.GetProperty("expectedHorizontal").GetBoolean(), snapped.IsHorizontal, $"[{id}] snap horizontal");
+        Assert(Math.Abs(snapped.Left - c.GetProperty("expectedLeft").GetDouble()) < 0.01, $"[{id}] snap left got {snapped.Left}");
+        Assert(Math.Abs(snapped.Top - c.GetProperty("expectedTop").GetDouble()) < 0.01, $"[{id}] snap top got {snapped.Top}");
+    }
+
+    foreach (var c in root.GetProperty("resolveCases").EnumerateArray())
+    {
+        var id = c.GetProperty("id").GetString()!;
+        var workAreas = c.GetProperty("workAreaKeys").EnumerateArray().Select(e => areasByKey[e.GetString()!]).ToArray();
+        var resolved = WindowPlacementHelper.ResolvePlacement(
+            c.GetProperty("savedLeft").GetDouble(),
+            c.GetProperty("savedTop").GetDouble(),
+            c.GetProperty("windowWidth").GetDouble(),
+            c.GetProperty("windowHeight").GetDouble(),
+            c.GetProperty("snapToEdge").GetBoolean(),
+            ParseEdge(c.GetProperty("preferredEdge").GetString()!),
+            workAreas,
+            primary);
+        AssertEqual(ParseEdge(c.GetProperty("expectedEdge").GetString()!), resolved.Edge, $"[{id}] resolved edge");
+        Assert(Math.Abs(resolved.Left - c.GetProperty("expectedLeft").GetDouble()) < 0.01, $"[{id}] resolved left got {resolved.Left}");
+        Assert(Math.Abs(resolved.Top - c.GetProperty("expectedTop").GetDouble()) < 0.01, $"[{id}] resolved top got {resolved.Top}");
+    }
+
     return Task.CompletedTask;
 });
 

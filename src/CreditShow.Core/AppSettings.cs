@@ -321,38 +321,25 @@ public static class WindowPlacementHelper
         bool snapToEdge,
         bool currentlyHorizontal,
         IReadOnlyList<RectBounds> workAreas,
-        RectBounds primaryWorkArea)
+        RectBounds primaryWorkArea,
+        DockEdge previewEdge = DockEdge.None)
     {
         var refW = currentlyHorizontal ? horizontalWindowWidth : verticalWindowWidth;
         var refH = currentlyHorizontal ? horizontalWindowHeight : verticalWindowHeight;
         var target = FindBestWorkArea(centerX - refW / 2.0, centerY - refH / 2.0, refW, refH, workAreas, primaryWorkArea);
 
-        var bodyHalf = DockCardWidth / 2.0;
-        var distLeft = Math.Max(0, (centerX - bodyHalf) - target.Left);
-        var distRight = Math.Max(0, target.Right - (centerX + bodyHalf));
-        var distTop = Math.Max(0, (centerY - bodyHalf) - target.Top);
-        var distBottom = Math.Max(0, target.Bottom - (centerY + bodyHalf));
-        var minVert = Math.Min(distTop, distBottom);
-        var minHoriz = Math.Min(distLeft, distRight);
-
-        var preferHorizontal = minVert <= VerticalEdgeSnapThreshold && minVert < minHoriz;
-        if (!snapToEdge)
+        var edge = previewEdge;
+        if (edge == DockEdge.None)
         {
-            var freeW = preferHorizontal ? horizontalWindowWidth : verticalWindowWidth;
-            var freeH = preferHorizontal ? horizontalWindowHeight : verticalWindowHeight;
-            var freeLeft = ClampX(centerX - freeW / 2.0, freeW, target);
-            var freeTop = ClampY(centerY - freeH / 2.0, freeH, target);
-            return (freeLeft, freeTop, DockEdge.None, preferHorizontal);
-        }
-
-        DockEdge edge;
-        if (preferHorizontal)
-        {
-            edge = distTop <= distBottom ? DockEdge.Top : DockEdge.Bottom;
-        }
-        else
-        {
-            edge = distLeft <= distRight ? DockEdge.Left : DockEdge.Right;
+            var half = DockCardWidth / 2.0;
+            var distLeft = Math.Max(0, centerX - half - target.Left);
+            var distRight = Math.Max(0, target.Right - centerX - half);
+            var distTop = Math.Max(0, centerY - half - target.Top);
+            var distBottom = Math.Max(0, target.Bottom - centerY - half);
+            var minVert = Math.Min(distTop, distBottom);
+            edge = minVert <= VerticalEdgeSnapThreshold && minVert < Math.Min(distLeft, distRight)
+                ? (distTop <= distBottom ? DockEdge.Top : DockEdge.Bottom)
+                : (distLeft <= distRight ? DockEdge.Left : DockEdge.Right);
         }
 
         var isHorizontal = IsHorizontalEdge(edge);
@@ -360,6 +347,11 @@ public static class WindowPlacementHelper
         var h = isHorizontal ? horizontalWindowHeight : verticalWindowHeight;
         var rawLeft = ClampX(centerX - w / 2.0, w, target);
         var rawTop = ClampY(centerY - h / 2.0, h, target);
+        if (!snapToEdge)
+        {
+            return (rawLeft, rawTop, DockEdge.None, isHorizontal);
+        }
+
         var anchored = AnchorToEdge(rawLeft, rawTop, w, h, edge, target);
         return (anchored.Left, anchored.Top, anchored.Edge, isHorizontal);
     }

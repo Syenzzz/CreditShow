@@ -207,9 +207,9 @@ final class MainViewModel: ObservableObject {
             }
         }
 
-        if nextDiscs != discs {
+        let discsChanged = nextDiscs != discs
+        if discsChanged {
             discs = nextDiscs
-            onDiscsChanged?(nextDiscs)
         }
 
         if let activeKey = activeDiscKey {
@@ -218,6 +218,10 @@ final class MainViewModel: ObservableObject {
             if matched == nil {
                 activeDiscKey = nil
             }
+        }
+
+        if discsChanged {
+            onDiscsChanged?(nextDiscs)
         }
 
         let nextTray = computeTraySummary(nowUtc: now)
@@ -299,7 +303,8 @@ final class MainViewModel: ObservableObject {
         let itemGap: Double = previousService == nil ? 0.0 : (hasGroupDivider ? 6.0 : (isSameServiceAsPrev ? 6.0 : 8.0))
 
         return RingDiscViewModel(
-            key: DiscKey(service: snapshot.service, groupId: group?.id),
+            key: DiscKey(service: snapshot.service, groupId: snapshot.service == .antigravity
+                ? group.map(AntigravityProvider.poolKey) : group?.id),
             glyph: glyph,
             glyphColorHex: glyphHex,
             outerRing: outer,

@@ -7,12 +7,20 @@ import Foundation
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let wakeNotificationName = Notification.Name("com.syenzzz.creditshow.wake")
 
-    private var lockFileDescriptor: Int32 = -1
+    private struct StartupReadySignal: Encodable {
+        let pid: Int32
+        let version: String
+        let windowReady: Bool
+        let statusBarReady: Bool
+        let mainLoopReady: Bool
+    }
+
+    private var instanceLockHandle: SingleInstanceLockHandle?
+    private var wakeObserver: NSObjectProtocol?
     private var paths = CreditShowPaths()
     private var settings = AppSettings()
     private var executablePath: String?
-    private var appBundlePath: String?
-    private var currentVersion = "1.0.3"
+    private var currentVersion = AppUpdater.currentVersion()
     private var updater = AppUpdater()
 
     private var coordinator: RefreshCoordinator?
@@ -36,15 +44,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         paths = CreditShowPaths()
-        try? FileManager.default.createDirectory(at: paths.dataDirectory, withIntermediateDirectories: true)
 
-        if !acquireSingleInstanceLock() {
-            DistributedNotificationCenter.default().post(name: Self.wakeNotificationName, object: paths.dataDirectory.path)
-            NSApp.terminate(nil)
-            return
+        switch SingleInstanceLock.acquire(in: paths.dataDirectory) {
+        case .acquired(let handle):
+            instanceLockHandle = handle
+        case .alreadyRunning:
+            DistributedNotificationCenter.default().postNotificationName(
+                Self.wakeNotificationName,
+                object: paths.dataDirectory.path,
+                userInfo: nil,
+                deliverImmediately: true
+            )
+            exit(0)
+        case .failed(let errnoCode, let message):
+            let diag = "CreditShow 启动失败：单实例锁初始化失败（errno=\(errnoCode)）：\(message)\n"
+            fputs(diag, stderr)
+            fflush(stderr)
+            if !Self.isAutomatedOrHeadlessLaunch() {
+                showAlert(
+                    title: "CreditShow 启动失败",
+                    message: "无法锁定数据目录，已中止启动以避免多实例冲突。\n\n\(message)"
+                )
+            }
+            exit(2)
         }
 
-        DistributedNotificationCenter.default().addObserver(
+        wakeObserver = DistributedNotificationCenter.default().addObserver(
             forName: Self.wakeNotificationName,
             object: paths.dataDirectory.path,
             queue: .main
@@ -56,21 +81,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         settings = AtomicJsonStore.load(AppSettings.self, from: paths.settingsPath) ?? AppSettings()
         executablePath = LaunchAgentManager.resolveExecutablePath()
-        appBundlePath = LaunchAgentManager.resolveAppBundlePath(executablePath: executablePath)
         currentVersion = AppUpdater.currentVersion()
-
-        if ProcessInfo.processInfo.environment["CREDITSHOW_DATA_DIR"] == nil {
-            _ = LaunchAgentManager.setEnabled(settings.launchAtStartup, executablePath: executablePath)
-        }
 
         let serviceOrder = settings.normalizedServiceOrder()
         let visibleServices = settings.normalizedVisibleServices()
 
-        let agyOverride = ProcessInfo.processInfo.environment["CREDITSHOW_AGY_PATH"]
+        let codexOverride = Self.normalizedOptionalPath(settings.codexExecutablePath)
+        let agyOverride = Self.normalizedOptionalPath(settings.agyExecutablePath)
         let providers: [QuotaProvider] = [
-            CodexProvider(),
+            CodexProvider(client: StdioCodexAppServerClient(overrideExecutablePath: codexOverride)),
             ClaudeProvider(paths: paths),
-            AntigravityProvider(overrideExecutablePath: (agyOverride?.isEmpty == false) ? agyOverride : nil)
+            AntigravityProvider(overrideExecutablePath: agyOverride)
         ]
 
         let coord = RefreshCoordinator(providers: providers, cachePath: paths.snapshotsCachePath)
@@ -93,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let status = StatusBarController(
             isSnapToEdge: { [weak self] in self?.dockController?.currentSettings.snapToEdge ?? self?.settings.snapToEdge ?? true },
             isLaunchAtStartup: { [weak self] in self?.isLaunchAtStartupEnabled() ?? false },
+            getLaunchAtStartupMenuLabel: { [weak self] in self?.getLaunchAtStartupMenuLabel() ?? "开机自启" },
             getServiceOrder: { [weak vm] in vm?.serviceOrder ?? AppSettings.allServices },
             getVisibleServices: { [weak vm] in vm?.visibleServices ?? AppSettings.defaultVisibleServices },
             onSetServiceVisibility: { [weak self] service, visible in self?.setServiceVisibility(service, visible: visible) },
@@ -111,7 +133,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onToggleLaunchAtStartup: { [weak self] in self?.toggleLaunchAtStartup() },
             getUpdateMenuLabel: { [weak self] in self?.getUpdateMenuLabel() ?? "检查更新" },
             onCheckUpdates: { [weak self] in self?.checkForUpdates(manual: true) },
-            onExit: { NSApp.terminate(nil) }
+            onExit: { NSApp.terminate(nil) },
+            onMenuWillOpen: { [weak self] in self?.dockController?.closeAllPopovers() }
         )
         self.statusBar = status
 
@@ -135,22 +158,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         startTimers()
 
         dock.show()
+        scheduleReadySignalIfRequested()
         triggerRefreshVisible()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         dockController?.persistPlacement()
         dockController?.shutdown()
+        if let observer = wakeObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+            wakeObserver = nil
+        }
         autoRefreshTimer?.invalidate()
         uiTickTimer?.invalidate()
         startupUpdateTimer?.invalidate()
         periodicUpdateTimer?.invalidate()
+        claudeDebounceWorkItem?.cancel()
         claudeDirWatcher?.cancel()
-        if claudeDirFd >= 0 { close(claudeDirFd) }
-        if lockFileDescriptor >= 0 {
-            flock(lockFileDescriptor, LOCK_UN)
-            close(lockFileDescriptor)
+        if claudeDirFd >= 0 {
+            close(claudeDirFd)
+            claudeDirFd = -1
         }
+        instanceLockHandle?.release()
+        instanceLockHandle = nil
     }
 
     // MARK: - Actions
@@ -220,9 +250,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.launchAtStartup && LaunchAgentManager.isEnabled(executablePath: executablePath)
     }
 
+    private func getLaunchAtStartupMenuLabel() -> String {
+        if isLaunchAtStartupEnabled() {
+            return "开机自启（已写入登录项）"
+        }
+        if settings.launchAtStartup {
+            return "开机自启（需重新启用）"
+        }
+        return "开机自启"
+    }
+
     private func toggleLaunchAtStartup() {
         let target = !isLaunchAtStartupEnabled()
-        let res = LaunchAgentManager.setEnabled(target, executablePath: executablePath)
+        let res = LaunchAgentManager.setEnabled(
+            target,
+            executablePath: executablePath,
+            requireExecutable: true
+        )
         if !res.success {
             showAlert(title: "开机自启", message: res.errorMessage ?? "无法更新开机自启设置。")
             return
@@ -242,7 +286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func getUpdateMenuLabel() -> String {
         if let availableUpdate {
-            return "更新至 \(availableUpdate.tagName)"
+            return "发现新版本 \(availableUpdate.tagName)"
         }
         return "检查更新 (v\(currentVersion))"
     }
@@ -290,8 +334,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         alert.informativeText = "\(result.errorMessage ?? "检查更新失败。")\n\n是否打开 GitHub 发布页查看？"
                         alert.addButton(withTitle: "打开发布页")
                         alert.addButton(withTitle: "取消")
-                        if alert.runModal() == .alertFirstButtonReturn, let url = URL(string: AppUpdater.latestReleaseWebUrl) {
-                            NSWorkspace.shared.open(url)
+                        if alert.runModal() == .alertFirstButtonReturn {
+                            NSWorkspace.shared.open(AppUpdater.trustedReleasePageUrl(nil))
                         }
                     }
                 }
@@ -318,20 +362,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let ctrl = UpdateWindowController(
-            updater: updater,
             currentVersion: currentVersion,
             release: release,
-            updatesRootDirectory: paths.updatesDirectory,
-            appBundlePath: appBundlePath,
             onSkipVersion: { [weak self] version in
                 guard let self else { return }
                 var updated = self.dockController?.currentSettings ?? self.settings
                 updated.ignoredUpdateVersion = version
                 self.dockController?.applyIgnoredUpdateVersion(version)
                 self.saveSettings(updated)
-            },
-            onShutdownForUpdate: {
-                NSApp.terminate(nil)
             }
         )
         ctrl.onClosed = { [weak self] in
@@ -404,16 +442,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return attrs?[.modificationDate] as? Date
     }
 
-    private func acquireSingleInstanceLock() -> Bool {
-        let lockPath = paths.dataDirectory.appendingPathComponent(".instance.lock").path
-        let fd = open(lockPath, O_CREAT | O_RDWR, 0o600)
-        guard fd >= 0 else { return true }
-        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
-            close(fd)
-            return false
+    private func scheduleReadySignalIfRequested() {
+        guard let rawPath = ProcessInfo.processInfo.environment["CREDITSHOW_READY_FILE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !rawPath.isEmpty
+        else {
+            return
         }
-        lockFileDescriptor = fd
-        return true
+        let readyURL = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath).standardizedFileURL
+        emitReadySignalWhenReady(to: readyURL, remainingAttempts: 60)
+    }
+
+    private func emitReadySignalWhenReady(to readyURL: URL, remainingAttempts: Int) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let windowReady = self.dockController?.isWindowReady ?? false
+            let statusBarReady = self.statusBar?.isReady ?? false
+            if windowReady && statusBarReady {
+                let payload = StartupReadySignal(
+                    pid: ProcessInfo.processInfo.processIdentifier,
+                    version: self.currentVersion,
+                    windowReady: true,
+                    statusBarReady: true,
+                    mainLoopReady: true
+                )
+                do {
+                    try AtomicJsonStore.save(payload, to: readyURL)
+                } catch {
+                    fputs("CreditShow 写入就绪文件失败：\(error.localizedDescription)\n", stderr)
+                    fflush(stderr)
+                }
+                return
+            }
+            if remainingAttempts > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    self?.emitReadySignalWhenReady(to: readyURL, remainingAttempts: remainingAttempts - 1)
+                }
+            } else {
+                fputs("CreditShow 就绪检测超时：windowReady=\(windowReady), statusBarReady=\(statusBarReady)\n", stderr)
+                fflush(stderr)
+            }
+        }
+    }
+
+    private static func normalizedOptionalPath(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func isAutomatedOrHeadlessLaunch() -> Bool {
+        let env = ProcessInfo.processInfo.environment
+        let keys = ["CI", "GITHUB_ACTIONS", "CREDITSHOW_READY_FILE", "CREDITSHOW_DISABLE_UPDATE_CHECK", "CREDITSHOW_DATA_DIR"]
+        return keys.contains { key in
+            guard let val = env[key]?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+            return !val.isEmpty
+        }
     }
 
     private func showAlert(title: String, message: String) {

@@ -1,5 +1,6 @@
 import AppKit
 import CreditShowCore
+import QuartzCore
 import SwiftUI
 
 private final class DockBorderlessPanel: NSPanel {
@@ -33,12 +34,37 @@ private final class DockBorderlessPanel: NSPanel {
     }
 }
 
+/// Dedicated visual surface + vector shadow child window that is permanently click-through.
+private final class DockSurfacePassthroughPanel: NSPanel {
+    init(contentRect: NSRect) {
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        ignoresMouseEvents = true
+        level = .floating
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        hidesOnDeactivate = false
+        isMovable = false
+    }
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
 private final class FlippedContainerView: NSView {
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
 }
 
 private final class DockInteractionView: NSView {
+    var isPointInsideBody: ((CGPoint) -> Bool)?
+    var isDragActive: (() -> Bool)?
     var onMouseEntered: ((CGPoint) -> Void)?
     var onMouseMoved: ((CGPoint) -> Void)?
     var onMouseExited: (() -> Void)?
@@ -48,9 +74,22 @@ private final class DockInteractionView: NSView {
     var onRightMouseDown: ((NSEvent) -> Void)?
 
     private var trackingArea: NSTrackingArea?
+    private var insideBodyHover = false
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        // `point` is in superview coordinates. Convert to self before shape testing.
+        let local = convert(point, from: superview)
+        if isDragActive?() == true {
+            return self
+        }
+        guard bounds.contains(local), isPointInsideBody?(local) ?? true else {
+            return nil
+        }
+        return super.hitTest(point)
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -68,18 +107,25 @@ private final class DockInteractionView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        onMouseEntered?(convert(event.locationInWindow, from: nil))
+        let pt = convert(event.locationInWindow, from: nil)
+        updateHoverState(at: pt)
     }
 
     override func mouseMoved(with event: NSEvent) {
-        onMouseMoved?(convert(event.locationInWindow, from: nil))
+        let pt = convert(event.locationInWindow, from: nil)
+        updateHoverState(at: pt)
     }
 
     override func mouseExited(with event: NSEvent) {
-        onMouseExited?()
+        if insideBodyHover {
+            insideBodyHover = false
+            onMouseExited?()
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        guard isDragActive?() == true || (isPointInsideBody?(pt) ?? true) else { return }
         onMouseDown?(event)
     }
 
@@ -92,17 +138,40 @@ private final class DockInteractionView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        guard isPointInsideBody?(pt) ?? true else { return }
         onRightMouseDown?(event)
+    }
+
+    private func updateHoverState(at pt: CGPoint) {
+        let inside = isPointInsideBody?(pt) ?? bounds.contains(pt)
+        if inside {
+            if !insideBodyHover {
+                insideBodyHover = true
+                onMouseEntered?(pt)
+            } else {
+                onMouseMoved?(pt)
+            }
+        } else if insideBodyHover {
+            insideBodyHover = false
+            onMouseExited?()
+        }
     }
 }
 
 @MainActor
-final class FloatingDockController {
+final class FloatingDockController: NSObject {
     private enum MotionMode {
         case idle
         case peeling
         case freeDrag
         case settling
+    }
+
+    private enum ActivePopoverKind {
+        case none
+        case detail
+        case order
     }
 
     private static let dragThreshold: Double = 5.0
@@ -114,21 +183,30 @@ final class FloatingDockController {
     private static let discSize: Double = 46.0
     private static let dividerSpan: Double = 7.0
     private static let majorPaddingTotal: Double = 18.0
+    // Popover cards use 24pt shadow padding so shadows never clip; offset gap compensates cleanly.
+    private static let popoverCardGap: Double = -16.0
 
     private let viewModel: MainViewModel
     private let panel: DockBorderlessPanel
+    private let surfacePanel: DockSurfacePassthroughPanel
     private let rootView: DockInteractionView
     private let glassView = LiquidGlassView()
     private let discContainer = FlippedContainerView()
     private var discViews: [ConcentricQuotaRingView] = []
     private var separatorViews: [NSView] = []
+    private var bodyOffsetInSurface = CGPoint(x: WindowPlacementHelper.shadowMargin, y: WindowPlacementHelper.shadowMargin)
 
     private let detailPanel = FloatingGlassPopoverPanel()
     private let orderPanel = FloatingGlassPopoverPanel()
+    private let orderDragSession = OrderDragSession()
     private var detailHosting: NSHostingView<DetailCardView>?
     private var orderHosting: NSHostingView<OrderCardView>?
+    private var activePopoverKind: ActivePopoverKind = .none
+    private var popoverToken: UInt64 = 0
     private var globalClickMonitor: Any?
     private var localClickMonitor: Any?
+    private var notificationObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     private let saveSettings: (AppSettings) -> Void
     private let refreshAction: () -> Void
@@ -150,12 +228,14 @@ final class FloatingDockController {
     private var wallGap = 200.0
     private var allowWallClip: Bool
     private var isHorizontal = false
+    private var reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
     private var motionMode: MotionMode = .idle
     private var dragPending = false
     private var didDrag = false
     private weak var pressedDiscView: ConcentricQuotaRingView?
     private var pressCursorTopLeft = CGPoint.zero
+    private var lastCursorTopLeft = CGPoint.zero
     private var anchorEdge: DockEdge = .right
     private var anchorLeft = 0.0
     private var anchorTop = 0.0
@@ -190,8 +270,14 @@ final class FloatingDockController {
     private var flowPhase = 0.0
     private var breath = 0.0
 
-    private var renderTimer: Timer?
-    private var lastFrameTime: CFAbsoluteTime = 0
+    private var frameClock = DockAnimationClock()
+    private var displayLinkRef: AnyObject?
+    private var fallbackTimer: Timer?
+    private var isSteppingFrame = false
+
+    var isWindowReady: Bool {
+        panel.isVisible && surfacePanel.isVisible
+    }
 
     init(
         viewModel: MainViewModel,
@@ -224,19 +310,25 @@ final class FloatingDockController {
         self.shadowElevation = initEdge == .none ? 0.65 : 0.0
         self.shadowTarget = self.shadowElevation
 
-        self.rootView = DockInteractionView(frame: NSRect(x: 0, y: 0, width: 100, height: 158))
-        self.panel = DockBorderlessPanel(contentRect: NSRect(x: 0, y: 0, width: 100, height: 158))
+        let initBodyW = WindowPlacementHelper.dockCardWidth
+        let initBodyH = 118.0
+        self.rootView = DockInteractionView(frame: NSRect(x: 0, y: 0, width: initBodyW, height: initBodyH))
+        self.panel = DockBorderlessPanel(contentRect: NSRect(x: 0, y: 0, width: initBodyW, height: initBodyH))
         self.panel.contentView = rootView
 
-        glassView.autoresizingMask = [.width, .height]
-        glassView.frame = rootView.bounds
-        rootView.addSubview(glassView)
+        self.surfacePanel = DockSurfacePassthroughPanel(contentRect: NSRect(x: 0, y: 0, width: WindowPlacementHelper.dockWindowWidth, height: 158))
+        self.glassView.frame = NSRect(x: 0, y: 0, width: WindowPlacementHelper.dockWindowWidth, height: 158)
+        self.glassView.autoresizingMask = [.width, .height]
+        self.surfacePanel.contentView = glassView
+
+        super.init()
 
         discContainer.wantsLayer = true
         rootView.addSubview(discContainer)
 
         setupInteractions()
         setupPopovers()
+        setupSystemObservers()
 
         viewModel.onDiscsChanged = { [weak self] discs in
             self?.rebuildDiscViews(discs)
@@ -244,33 +336,38 @@ final class FloatingDockController {
 
         rebuildDiscViews(viewModel.discs)
         applyResolvedPlacement(animate: false)
-
-        NotificationCenter.default.addObserver(
-            forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.reanchorPreservingEdge()
-            }
-        }
     }
 
     func shutdown() {
-        renderTimer?.invalidate()
-        renderTimer = nil
+        stopRenderLoop()
+        closeAllPopovers()
+        for token in notificationObservers {
+            NotificationCenter.default.removeObserver(token)
+        }
+        notificationObservers.removeAll()
+        for token in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        workspaceObservers.removeAll()
         if let m = globalClickMonitor { NSEvent.removeMonitor(m); globalClickMonitor = nil }
         if let m = localClickMonitor { NSEvent.removeMonitor(m); localClickMonitor = nil }
+        panel.removeChildWindow(surfacePanel)
+        surfacePanel.orderOut(nil)
+        panel.orderOut(nil)
     }
 
     func show() {
-        panel.orderFrontRegardless()
         applyResolvedPlacement(animate: false)
+        attachSurfaceChildIfNeeded()
+        surfacePanel.orderFrontRegardless()
+        panel.orderFrontRegardless()
     }
 
     func showAndBringToFront() {
-        panel.orderFrontRegardless()
         applyResolvedPlacement(animate: false)
+        attachSurfaceChildIfNeeded()
+        surfacePanel.orderFrontRegardless()
+        panel.orderFrontRegardless()
         panel.makeKeyAndOrderFront(nil)
     }
 
@@ -300,7 +397,7 @@ final class FloatingDockController {
     func setSnapToEdge(_ snapToEdge: Bool) {
         currentSettings.snapToEdge = snapToEdge
         if snapToEdge {
-            beginSnapSettle(persistAfter: true, animate: true)
+            beginSnapSettle(persistAfter: true, animate: !reduceMotion)
         } else {
             currentEdge = .none
             allowWallClip = false
@@ -310,20 +407,39 @@ final class FloatingDockController {
             wallTetherTarget = 0.0
             shadowTarget = 0.72
             currentSettings.dockedEdge = .none
-            triggerShimmer()
-            ensureRenderLoop()
+            if reduceMotion {
+                adhesion = 0.0
+                pullStretch = 0.0
+                wallAnchor = 0.0
+                wallTether = 0.0
+                shadowElevation = 0.72
+                applyPanelFrame(x: winX, y: winY, w: winW, h: winH)
+                pushSurfaceVisuals()
+            } else {
+                triggerShimmer()
+                ensureRenderLoop()
+            }
             persistPlacement()
         }
     }
 
     func openOrderPopup() {
-        closeDetailPopover()
-        positionAndShowPopover(orderPanel, anchorView: nil)
+        orderDragSession.resetForNewPresentation()
+        openPopover(.order, anchorView: nil)
     }
 
     func closeAllPopovers() {
-        closeDetailPopover()
-        closeOrderPopover()
+        orderDragSession.cancel()
+        popoverToken &+= 1
+        activePopoverKind = .none
+        if detailPanel.isVisible {
+            detailPanel.orderOut(nil)
+        }
+        viewModel.selectDetail(nil)
+        if orderPanel.isVisible {
+            orderPanel.orderOut(nil)
+        }
+        removeOutsideClickMonitorsIfNoneOpen()
     }
 
     func persistPlacement() {
@@ -340,16 +456,132 @@ final class FloatingDockController {
 
     // MARK: - Setup
 
+    private func attachSurfaceChildIfNeeded() {
+        if surfacePanel.parent !== panel {
+            panel.addChildWindow(surfacePanel, ordered: .below)
+        }
+    }
+
+    private func setupSystemObservers() {
+        let nc = NotificationCenter.default
+        notificationObservers.append(
+            nc.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleScreenOrWakeChange()
+                }
+            }
+        )
+
+        notificationObservers.append(
+            nc.addObserver(
+                forName: NSMenu.didBeginTrackingNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.closeAllPopovers()
+                }
+            }
+        )
+
+        let ws = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            ws.addObserver(
+                forName: NSWorkspace.activeSpaceDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.closeAllPopovers()
+                }
+            }
+        )
+
+        workspaceObservers.append(
+            ws.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleScreenOrWakeChange()
+                }
+            }
+        )
+
+        workspaceObservers.append(
+            ws.addObserver(
+                forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleReduceMotionChanged()
+                }
+            }
+        )
+    }
+
+    private func handleReduceMotionChanged() {
+        let next = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        guard next != reduceMotion else { return }
+        reduceMotion = next
+        if next {
+            pullStretch = 0.0
+            pullTarget = 0.0
+            shimmerProgress = -1.0
+            breath = 0.0
+            specIntensity = 0.0
+            if motionMode == .settling {
+                winX = targetX
+                winY = targetY
+                adhesion = adhesionTarget
+                wallAnchor = wallAnchorTarget
+                wallTether = wallTetherTarget
+                collapse = collapseTarget
+                shadowElevation = shadowTarget
+                bridgeAmount = bridgeTarget
+                motionMode = .idle
+                discContainer.layer?.opacity = 1.0
+            }
+            applyPanelFrame(x: winX, y: winY, w: winW, h: winH)
+            pushSurfaceVisuals()
+            if motionMode == .idle {
+                stopRenderLoop()
+            }
+        }
+    }
+
+    private func handleScreenOrWakeChange() {
+        if motionMode == .peeling || motionMode == .freeDrag {
+            dragPending = false
+            pressedDiscView?.setPressed(false)
+            pressedDiscView = nil
+            clearBridgeState(immediate: true)
+            beginSnapSettle(persistAfter: true, animate: false)
+        } else {
+            reanchorPreservingEdge()
+        }
+        if activePopoverKind != .none {
+            closeAllPopovers()
+        }
+    }
+
     private func setupInteractions() {
         panel.onKeyAction = { [weak self] event in
             guard let self else { return false }
-            if event.keyCode == 53 { // Esc
-                if self.detailPanel.isVisible || self.orderPanel.isVisible {
+            if event.keyCode == 53 { // Esc — consume only when a popover or drag is active
+                if self.activePopoverKind != .none || self.detailPanel.isVisible || self.orderPanel.isVisible {
                     self.closeAllPopovers()
                     return true
                 }
+                return false
             }
-            // F5 (96) or Cmd+R (15)
+            // F5 (96) or Cmd+R
             let isCmdR = event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "r"
             if event.keyCode == 96 || isCmdR {
                 self.refreshAction()
@@ -358,24 +590,42 @@ final class FloatingDockController {
             return false
         }
 
+        rootView.isDragActive = { [weak self] in
+            guard let self else { return false }
+            return self.dragPending || self.motionMode == .peeling || self.motionMode == .freeDrag
+        }
+
+        rootView.isPointInsideBody = { [weak self] localPt in
+            guard let self else { return false }
+            let surfacePt = CGPoint(
+                x: localPt.x + self.bodyOffsetInSurface.x,
+                y: localPt.y + self.bodyOffsetInSurface.y
+            )
+            return self.glassView.containsInteractivePoint(surfacePt)
+        }
+
         rootView.onMouseEntered = { [weak self] pt in
             guard let self else { return }
             self.isHovered = true
             self.updateSpecular(from: pt)
-            self.ensureRenderLoop()
+            if !self.reduceMotion {
+                self.ensureRenderLoop()
+            }
         }
 
         rootView.onMouseMoved = { [weak self] pt in
             guard let self else { return }
             self.isHovered = true
             self.updateSpecular(from: pt)
-            self.ensureRenderLoop()
+            if !self.reduceMotion {
+                self.ensureRenderLoop()
+            }
         }
 
         rootView.onMouseExited = { [weak self] in
             guard let self else { return }
             self.isHovered = false
-            if self.motionMode == .idle {
+            if self.motionMode == .idle && !self.reduceMotion {
                 self.ensureRenderLoop()
             }
         }
@@ -423,26 +673,64 @@ final class FloatingDockController {
         let dHost = NSHostingView(rootView: detailView)
         detailHosting = dHost
         detailPanel.contentView = dHost
-        detailPanel.onEscapeKey = { [weak self] in self?.closeDetailPopover() }
+        detailPanel.onEscapeKey = { [weak self] in self?.closeAllPopovers() }
+        detailPanel.onResignKey = { [weak self] in
+            guard let self else { return }
+            let token = self.popoverToken
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.popoverToken == token, self.activePopoverKind == .detail else { return }
+                if NSApp.keyWindow !== self.detailPanel && NSApp.keyWindow !== self.panel {
+                    self.closeAllPopovers()
+                }
+            }
+        }
 
         let orderView = OrderCardView(
             viewModel: viewModel,
-            onReorder: { [weak self] nextOrder in
+            dragSession: orderDragSession,
+            onCommitOrder: { [weak self] nextOrder in
                 self?.setServiceOrderAction(nextOrder)
             },
             onClose: { [weak self] in
-                self?.closeOrderPopover()
+                self?.closeAllPopovers()
             }
         )
         let oHost = NSHostingView(rootView: orderView)
         orderHosting = oHost
         orderPanel.contentView = oHost
-        orderPanel.onEscapeKey = { [weak self] in self?.closeOrderPopover() }
+        orderPanel.onEscapeKey = { [weak self] in self?.closeAllPopovers() }
+        orderPanel.onResignKey = { [weak self] in
+            guard let self else { return }
+            let token = self.popoverToken
+            self.orderDragSession.cancel()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.popoverToken == token, self.activePopoverKind == .order else { return }
+                if NSApp.keyWindow !== self.orderPanel && NSApp.keyWindow !== self.panel {
+                    self.closeAllPopovers()
+                }
+            }
+        }
     }
 
     // MARK: - Discs Layout
 
     private func rebuildDiscViews(_ discs: [RingDiscViewModel]) {
+        // Auto-close detail popover if the active disc disappeared after refresh
+        if activePopoverKind == .detail && viewModel.activeDetail == nil {
+            closeAllPopovers()
+        }
+
+        // Keep tracking, presses and running ring animations alive across data-only refreshes.
+        if discViews.elementsEqual(discs, by: { view, next in
+            let old = view.currentDisc
+            return old.key == next.key && old.itemGap == next.itemGap && old.showsSeparator == next.showsSeparator
+        }) {
+            for (view, disc) in zip(discViews, discs) where view.currentDisc != disc {
+                view.update(disc: disc)
+            }
+            return
+        }
+
         for v in discViews { v.removeFromSuperview() }
         for s in separatorViews { s.removeFromSuperview() }
         discViews.removeAll()
@@ -490,13 +778,15 @@ final class FloatingDockController {
         winH = Double(nextSize.height)
 
         let margin = WindowPlacementHelper.shadowMargin
+        let bodyW = max(LiquidGlassView.orbDiameter, winW - margin * 2.0)
+        let bodyH = max(LiquidGlassView.orbDiameter, winH - margin * 2.0)
         let padX = isHorizontal ? 9.0 : 7.0
         let padY = isHorizontal ? 7.0 : 9.0
         discContainer.frame = NSRect(
-            x: margin + padX,
-            y: margin + padY,
-            width: winW - (margin + padX) * 2.0,
-            height: winH - (margin + padY) * 2.0
+            x: padX,
+            y: padY,
+            width: max(1.0, bodyW - padX * 2.0),
+            height: max(1.0, bodyH - padY * 2.0)
         )
 
         var cursor = 0.0
@@ -534,26 +824,49 @@ final class FloatingDockController {
     // MARK: - Click & Popover Positioning
 
     private func handleDiscClicked(_ disc: RingDiscViewModel, anchorView: NSView) {
-        closeOrderPopover()
-        if detailPanel.isVisible && viewModel.activeDiscKey == disc.key {
-            closeDetailPopover()
+        if activePopoverKind == .detail && detailPanel.isVisible && viewModel.activeDiscKey == disc.key {
+            closeAllPopovers()
             return
         }
         viewModel.selectDetail(disc)
-        positionAndShowPopover(detailPanel, anchorView: anchorView)
+        openPopover(.detail, anchorView: anchorView)
+    }
+
+    private func openPopover(_ kind: ActivePopoverKind, anchorView: NSView?) {
+        // Cancel any active order drag and invalidate previous popover resign callbacks first
+        orderDragSession.cancel()
+        popoverToken &+= 1
+        activePopoverKind = kind
+
+        if kind == .detail {
+            if orderPanel.isVisible { orderPanel.orderOut(nil) }
+            positionAndShowPopover(detailPanel, anchorView: anchorView)
+        } else if kind == .order {
+            if detailPanel.isVisible { detailPanel.orderOut(nil) }
+            viewModel.selectDetail(nil)
+            orderDragSession.resetForNewPresentation()
+            positionAndShowPopover(orderPanel, anchorView: nil)
+        }
     }
 
     private func positionAndShowPopover(_ popover: FloatingGlassPopoverPanel, anchorView: NSView?) {
         let hosting: NSView? = (popover === detailPanel) ? detailHosting : orderHosting
         hosting?.layoutSubtreeIfNeeded()
-        let contentSize = hosting?.fittingSize ?? NSSize(width: 260, height: 180)
+        let contentSize = hosting?.fittingSize ?? NSSize(width: 280, height: 200)
         let popW = max(180.0, Double(contentSize.width))
         let popH = max(100.0, Double(contentSize.height))
 
-        let (areas, primary) = getWorkAreasTopLeft()
+        let layout = captureScreenLayout()
         let centerX = winX + winW * 0.5
         let centerY = winY + winH * 0.5
-        let host = WindowPlacementHelper.findBestWorkArea(left: winX, top: winY, width: winW, height: winH, workAreas: areas, primary: primary)
+        let host = WindowPlacementHelper.findBestWorkArea(
+            left: winX,
+            top: winY,
+            width: winW,
+            height: winH,
+            workAreas: layout.workAreas,
+            primary: layout.primaryWorkArea
+        )
 
         let bodyLeft = winX + WindowPlacementHelper.shadowMargin
         let bodyRight = winX + winW - WindowPlacementHelper.shadowMargin
@@ -563,15 +876,15 @@ final class FloatingDockController {
         let anchorCenterX: Double
         let anchorCenterY: Double
         if let anchorView {
-            let rectInWin = anchorView.convert(anchorView.bounds, to: rootView)
-            anchorCenterX = winX + Double(rectInWin.midX)
-            anchorCenterY = winY + Double(rectInWin.midY)
+            let rectInRoot = anchorView.convert(anchorView.bounds, to: rootView)
+            anchorCenterX = winX + Double(bodyOffsetInSurface.x + rectInRoot.midX)
+            anchorCenterY = winY + Double(bodyOffsetInSurface.y + rectInRoot.midY)
         } else {
             anchorCenterX = centerX
             anchorCenterY = centerY
         }
 
-        let gap = -4.0
+        let gap = Self.popoverCardGap
         var popX: Double
         var popY: Double
 
@@ -602,22 +915,17 @@ final class FloatingDockController {
         popX = QuotaMath.clamp(popX, min: host.left + 4, max: max(host.left + 4, host.right - popW - 4))
         popY = QuotaMath.clamp(popY, min: host.top + 4, max: max(host.top + 4, host.bottom - popH - 4))
 
-        let cocoaRect = topLeftToCocoaRect(left: popX, top: popY, width: popW, height: popH)
-        popover.setFrame(cocoaRect, display: true)
+        let cocoa = ScreenCoordinateConverter.topLeftToCocoaRect(
+            left: popX,
+            top: popY,
+            width: popW,
+            height: popH,
+            referenceY: layout.referenceY
+        )
+        popover.setFrame(NSRect(x: cocoa.x, y: cocoa.y, width: cocoa.width, height: cocoa.height), display: true)
         popover.orderFrontRegardless()
         popover.makeKey()
         installOutsideClickMonitors()
-    }
-
-    private func closeDetailPopover() {
-        detailPanel.orderOut(nil)
-        viewModel.selectDetail(nil)
-        removeOutsideClickMonitorsIfNoneOpen()
-    }
-
-    private func closeOrderPopover() {
-        orderPanel.orderOut(nil)
-        removeOutsideClickMonitorsIfNoneOpen()
     }
 
     private func installOutsideClickMonitors() {
@@ -652,27 +960,28 @@ final class FloatingDockController {
 
     private func handleMouseDown(_ event: NSEvent) {
         let localPt = rootView.convert(event.locationInWindow, from: nil)
-        let bodyRect = CGRect(
-            x: WindowPlacementHelper.shadowMargin,
-            y: WindowPlacementHelper.shadowMargin,
-            width: winW - WindowPlacementHelper.shadowMargin * 2,
-            height: winH - WindowPlacementHelper.shadowMargin * 2
-        )
-        guard bodyRect.contains(localPt) else { return }
+        guard rootView.isPointInsideBody?(localPt) ?? true else { return }
 
+        let layout = captureScreenLayout()
         dragPending = true
         didDrag = false
-        pressCursorTopLeft = currentCursorTopLeft()
+        pressCursorTopLeft = currentCursorTopLeft(referenceY: layout.referenceY)
+        lastCursorTopLeft = pressCursorTopLeft
         pressedDiscView = discViewAt(localPt)
         pressedDiscView?.setPressed(true)
         updateSpecular(from: localPt)
-        ensureRenderLoop()
+        if !reduceMotion {
+            ensureRenderLoop()
+        }
     }
 
     private func handleMouseDragged(_ event: NSEvent) {
-        let cursor = currentCursorTopLeft()
+        let layout = captureScreenLayout()
+        let cursor = currentCursorTopLeft(referenceY: layout.referenceY)
+        lastCursorTopLeft = cursor
+
         if motionMode == .peeling || motionMode == .freeDrag {
-            updateDragTargets(cursor)
+            updateDragTargets(cursor, layout: layout)
             return
         }
 
@@ -685,7 +994,7 @@ final class FloatingDockController {
 
         pressedDiscView?.setPressed(false)
         pressedDiscView = nil
-        beginInteractiveDrag(cursor)
+        beginInteractiveDrag(cursor, layout: layout)
     }
 
     private func handleMouseUp(_ event: NSEvent) {
@@ -695,8 +1004,11 @@ final class FloatingDockController {
         dragPending = false
 
         if motionMode == .peeling || motionMode == .freeDrag {
-            updateDragTargets(currentCursorTopLeft())
-            endInteractiveDrag()
+            let layout = captureScreenLayout()
+            let cursor = currentCursorTopLeft(referenceY: layout.referenceY)
+            lastCursorTopLeft = cursor
+            updateDragTargets(cursor, layout: layout)
+            endInteractiveDrag(layout: layout)
         } else if let clickedDisc {
             clickedDisc.triggerClick()
         }
@@ -707,14 +1019,13 @@ final class FloatingDockController {
         return discViews.first { $0.frame.contains(ptInContainer) }
     }
 
-    private func beginInteractiveDrag(_ cursor: CGPoint) {
+    private func beginInteractiveDrag(_ cursor: CGPoint, layout: ScreenLayoutSnapshot) {
         dragPending = false
         didDrag = true
         closeAllPopovers()
         smoothVelX = 0
         smoothVelY = 0
 
-        let (areas, primary) = getWorkAreasTopLeft()
         if currentEdge != .none && currentSettings.snapToEdge {
             motionMode = .peeling
             anchorEdge = currentEdge
@@ -728,7 +1039,14 @@ final class FloatingDockController {
             clearBridgeState(immediate: true)
             anchorLeft = winX
             anchorTop = winY
-            anchorWorkArea = WindowPlacementHelper.findBestWorkArea(left: winX, top: winY, width: winW, height: winH, workAreas: areas, primary: primary)
+            anchorWorkArea = WindowPlacementHelper.findBestWorkArea(
+                left: winX,
+                top: winY,
+                width: winW,
+                height: winH,
+                workAreas: layout.workAreas,
+                primary: layout.primaryWorkArea
+            )
         } else {
             motionMode = .freeDrag
             previewEdge = .none
@@ -739,14 +1057,20 @@ final class FloatingDockController {
             pullTarget = 0.0
             collapseTarget = 1.0
             shadowTarget = 1.0
-            triggerShimmer()
+            if !reduceMotion {
+                triggerShimmer()
+            }
         }
 
-        updateDragTargets(cursor)
-        ensureRenderLoop()
+        updateDragTargets(cursor, layout: layout)
+        if reduceMotion {
+            applyImmediateDragFrame()
+        } else {
+            ensureRenderLoop()
+        }
     }
 
-    private func updateDragTargets(_ cursor: CGPoint) {
+    private func updateDragTargets(_ cursor: CGPoint, layout: ScreenLayoutSnapshot) {
         let inset = WindowPlacementHelper.edgeGap - WindowPlacementHelper.shadowMargin
 
         if motionMode == .peeling {
@@ -772,18 +1096,20 @@ final class FloatingDockController {
                 wallAnchorTarget = 0.0
                 wallTetherTarget = 0.0
                 shadowTarget = 1.0
-                triggerShimmer()
-                updateDragTargets(cursor)
+                if !reduceMotion {
+                    triggerShimmer()
+                }
+                updateDragTargets(cursor, layout: layout)
                 return
             }
 
             let ratio = QuotaMath.clamp(max(0.0, outward) / Self.detachDistance, min: 0.0, max: 1.0)
             let eased = 1.0 - pow(1.0 - ratio, 1.85)
-            let stretch = eased * Self.maxPullStretch
+            let stretch = reduceMotion ? 0.0 : eased * Self.maxPullStretch
             pullTarget = stretch
-            adhesionTarget = 1.0 - 0.16 * ratio
-            collapseTarget = 0.15 * ratio
-            shadowTarget = ratio * 0.35
+            adhesionTarget = reduceMotion ? 1.0 : (1.0 - 0.16 * ratio)
+            collapseTarget = reduceMotion ? 0.0 : (0.15 * ratio)
+            shadowTarget = reduceMotion ? 0.0 : (ratio * 0.35)
 
             if WindowPlacementHelper.isHorizontalEdge(anchorEdge) {
                 let minX = anchorWorkArea.left + inset
@@ -796,11 +1122,21 @@ final class FloatingDockController {
                 targetX = anchorEdge == .left ? anchorLeft + stretch : anchorLeft - stretch
                 targetY = QuotaMath.clamp(anchorTop + dy, min: minY, max: maxY)
             }
+
+            if reduceMotion {
+                applyImmediateDragFrame()
+            }
             return
         }
 
-        let (areas, primary) = getWorkAreasTopLeft()
-        let host = WindowPlacementHelper.findBestWorkArea(left: Double(cursor.x), top: Double(cursor.y), width: 1, height: 1, workAreas: areas, primary: primary)
+        let host = WindowPlacementHelper.findBestWorkArea(
+            left: Double(cursor.x),
+            top: Double(cursor.y),
+            width: 1,
+            height: 1,
+            workAreas: layout.workAreas,
+            primary: layout.primaryWorkArea
+        )
         let orbHalf = LiquidGlassView.orbDiameter * 0.5
         let centerX = QuotaMath.clamp(Double(cursor.x), min: host.left + orbHalf, max: max(host.left + orbHalf, host.right - orbHalf))
         let centerY = QuotaMath.clamp(Double(cursor.y), min: host.top + orbHalf, max: max(host.top + orbHalf, host.bottom - orbHalf))
@@ -810,11 +1146,37 @@ final class FloatingDockController {
             centerY: centerY,
             bodyThickness: LiquidGlassView.orbDiameter,
             currentPreview: previewEdge,
-            workAreas: areas,
-            primaryWorkArea: primary
+            workAreas: layout.workAreas,
+            primaryWorkArea: layout.primaryWorkArea
         )
 
         previewEdge = preview
+        wallGap = distance
+        pullTarget = 0.0
+        collapseTarget = 1.0
+        shadowTarget = 1.0
+        adhesionTarget = 0.0
+        allowWallClip = false
+
+        if reduceMotion {
+            collapse = 1.0
+            adhesion = 0.0
+            wallAnchor = 0.0
+            wallTether = 0.0
+        }
+
+        evaluateFreeDragProgressTransitions(centerX: centerX, centerY: centerY, preview: preview, distance: distance)
+
+        targetX = centerX - winW * 0.5
+        targetY = centerY - winH * 0.5
+        applyBridgeMagneticPull(preview: preview, distance: distance)
+
+        if reduceMotion {
+            applyImmediateDragFrame()
+        }
+    }
+
+    private func evaluateFreeDragProgressTransitions(centerX: Double, centerY: Double, preview: DockEdge, distance: Double) {
         let wantHorizontal = WindowPlacementHelper.isHorizontalEdge(preview)
         if wantHorizontal != isHorizontal && collapse >= 0.55 && wallAnchor < 0.15 {
             isHorizontal = wantHorizontal
@@ -829,40 +1191,23 @@ final class FloatingDockController {
             layoutDiscsAndResizeWindow()
         }
 
-        targetX = centerX - winW * 0.5
-        targetY = centerY - winH * 0.5
-        pullTarget = 0.0
-        collapseTarget = 1.0
-        shadowTarget = 1.0
-        adhesionTarget = 0.0
-        allowWallClip = false
-        wallGap = distance
-
         if currentSettings.snapToEdge && preview != .none {
             if bridgeConnected && bridgeEdge == preview {
                 if distance > Self.bridgeDetachGap {
                     bridgeConnected = false
                     bridgeTarget = 0.0
-                    triggerShimmer()
+                    if !reduceMotion { triggerShimmer() }
                 }
             } else if collapse >= 0.80 && adhesion <= 0.10 && distance <= Self.bridgeAttachGap {
                 bridgeEdge = preview
                 bridgeConnected = true
                 bridgeTarget = 1.0
-                triggerShimmer()
+                if !reduceMotion { triggerShimmer() }
             }
 
             if bridgeConnected && bridgeEdge == preview {
                 bridgeBulgeTarget = 1.0
                 let closeness = 1.0 - QuotaMath.clamp(distance / Self.bridgeDetachGap, min: 0.0, max: 1.0)
-                let pullIn = min(distance, 3.8 * (0.35 + 0.65 * closeness))
-                switch preview {
-                case .left: targetX -= pullIn
-                case .right: targetX += pullIn
-                case .top: targetY -= pullIn
-                case .bottom: targetY += pullIn
-                case .none: break
-                }
                 shadowTarget = 1.0 - 0.35 * closeness
             } else if distance <= Self.bulgeStartGap {
                 if bridgeAmount < 0.04 { bridgeEdge = preview }
@@ -877,10 +1222,39 @@ final class FloatingDockController {
         }
     }
 
-    private func endInteractiveDrag() {
+    private func applyBridgeMagneticPull(preview: DockEdge, distance: Double) {
+        guard currentSettings.snapToEdge && bridgeConnected && bridgeEdge == preview else { return }
+        let closeness = 1.0 - QuotaMath.clamp(distance / Self.bridgeDetachGap, min: 0.0, max: 1.0)
+        let pullIn = reduceMotion ? 0.0 : min(distance, 3.8 * (0.35 + 0.65 * closeness))
+        switch preview {
+        case .left: targetX -= pullIn
+        case .right: targetX += pullIn
+        case .top: targetY -= pullIn
+        case .bottom: targetY += pullIn
+        case .none: break
+        }
+    }
+
+    private func applyImmediateDragFrame() {
+        winX = targetX
+        winY = targetY
+        adhesion = adhesionTarget
+        wallAnchor = wallAnchorTarget
+        wallTether = wallTetherTarget
+        pullStretch = 0.0
+        collapse = collapseTarget
+        shadowElevation = shadowTarget
+        bridgeAmount = bridgeTarget
+        bridgeBulge = bridgeBulgeTarget
+        bridgeShear = 0.0
+        discContainer.layer?.opacity = Float(QuotaMath.clamp(1.0 - collapse * 1.35, min: 0.0, max: 1.0))
+        applyPanelFrame(x: winX, y: winY, w: winW, h: winH)
+        pushSurfaceVisuals()
+    }
+
+    private func endInteractiveDrag(layout: ScreenLayoutSnapshot) {
         dragPending = false
         if motionMode == .peeling {
-            motionMode = .settling
             currentEdge = anchorEdge
             surfaceEdge = anchorEdge
             let inset = WindowPlacementHelper.edgeGap - WindowPlacementHelper.shadowMargin
@@ -898,30 +1272,39 @@ final class FloatingDockController {
             collapseTarget = 0.0
             shadowTarget = 0.0
             persistTargetPlacement(left: targetX, top: targetY, width: winW, edge: anchorEdge)
-            ensureRenderLoop()
+            if reduceMotion {
+                motionMode = .idle
+                applyImmediateDragFrame()
+                stopRenderLoop()
+            } else {
+                motionMode = .settling
+                ensureRenderLoop()
+            }
         } else {
-            beginSnapSettle(persistAfter: true, animate: true)
+            beginSnapSettle(persistAfter: true, animate: !reduceMotion, layout: layout)
         }
     }
 
-    private func beginSnapSettle(persistAfter: Bool, animate: Bool) {
-        let (areas, primary) = getWorkAreasTopLeft()
+    private func beginSnapSettle(persistAfter: Bool, animate: Bool, layout providedLayout: ScreenLayoutSnapshot? = nil) {
+        let layout = providedLayout ?? captureScreenLayout()
         let vertSize = computeWindowSize(horizontal: false)
         let horizSize = computeWindowSize(horizontal: true)
         let centerX = winX + winW * 0.5
         let centerY = winY + winH * 0.5
+        let released = motionMode == .freeDrag
 
         let snapped = WindowPlacementHelper.snapAfterDragOriented(
-            centerX: centerX,
-            centerY: centerY,
+            centerX: released ? targetX + winW * 0.5 : centerX,
+            centerY: released ? targetY + winH * 0.5 : centerY,
             verticalWindowWidth: Double(vertSize.width),
             verticalWindowHeight: Double(vertSize.height),
             horizontalWindowWidth: Double(horizSize.width),
             horizontalWindowHeight: Double(horizSize.height),
             snapToEdge: currentSettings.snapToEdge,
             currentlyHorizontal: isHorizontal,
-            workAreas: areas,
-            primaryWorkArea: primary
+            workAreas: layout.workAreas,
+            primaryWorkArea: layout.primaryWorkArea,
+            previewEdge: released ? previewEdge : .none
         )
 
         if snapped.isHorizontal != isHorizontal {
@@ -950,9 +1333,11 @@ final class FloatingDockController {
         wallTetherTarget = snapped.edge == .none ? 0.0 : 1.0
         shadowTarget = snapped.edge == .none ? 0.70 : 0.0
         clearBridgeState(immediate: true)
-        triggerShimmer()
+        if !reduceMotion {
+            triggerShimmer()
+        }
 
-        if !animate {
+        if !animate || reduceMotion {
             motionMode = .idle
             winX = snapped.left
             winY = snapped.top
@@ -962,8 +1347,10 @@ final class FloatingDockController {
             pullStretch = 0
             collapse = 0
             shadowElevation = shadowTarget
-            applyPanelFrame(x: winX, y: winY, w: winW, h: winH)
+            discContainer.layer?.opacity = 1.0
+            applyPanelFrame(x: winX, y: winY, w: winW, h: winH, layout: layout)
             pushSurfaceVisuals()
+            stopRenderLoop()
         } else {
             motionMode = .settling
             ensureRenderLoop()
@@ -993,7 +1380,7 @@ final class FloatingDockController {
         winW = Double(size.width)
         winH = Double(size.height)
 
-        let (areas, primary) = getWorkAreasTopLeft()
+        let layout = captureScreenLayout()
         var resolved = WindowPlacementHelper.resolvePlacement(
             savedLeft: currentSettings.windowLeft,
             savedTop: currentSettings.windowTop,
@@ -1001,8 +1388,8 @@ final class FloatingDockController {
             windowHeight: winH,
             snapToEdge: currentSettings.snapToEdge,
             preferredEdge: currentSettings.dockedEdge,
-            workAreas: areas,
-            primaryWorkArea: primary
+            workAreas: layout.workAreas,
+            primaryWorkArea: layout.primaryWorkArea
         )
 
         let edgeHorizontal = WindowPlacementHelper.isHorizontalEdge(resolved.edge)
@@ -1019,8 +1406,8 @@ final class FloatingDockController {
                 windowHeight: winH,
                 snapToEdge: currentSettings.snapToEdge,
                 preferredEdge: resolved.edge,
-                workAreas: areas,
-                primaryWorkArea: primary
+                workAreas: layout.workAreas,
+                primaryWorkArea: layout.primaryWorkArea
             )
         }
 
@@ -1039,26 +1426,54 @@ final class FloatingDockController {
         shadowElevation = resolved.edge == .none ? 0.70 : 0.0; shadowTarget = shadowElevation
 
         layoutDiscsAndResizeWindow()
-        applyPanelFrame(x: winX, y: winY, w: winW, h: winH)
+        applyPanelFrame(x: winX, y: winY, w: winW, h: winH, layout: layout)
         pushSurfaceVisuals()
     }
 
     private func reanchorPreservingEdge() {
-        let (areas, primary) = getWorkAreasTopLeft()
-        let resolved = WindowPlacementHelper.resolvePlacement(
+        let layout = captureScreenLayout()
+        var resolved = WindowPlacementHelper.resolvePlacement(
             savedLeft: winX,
             savedTop: winY,
             windowWidth: winW,
             windowHeight: winH,
             snapToEdge: currentSettings.snapToEdge,
             preferredEdge: currentEdge,
-            workAreas: areas,
-            primaryWorkArea: primary
+            workAreas: layout.workAreas,
+            primaryWorkArea: layout.primaryWorkArea
         )
+
+        let nextHorizontal = WindowPlacementHelper.isHorizontalEdge(resolved.edge)
+        if nextHorizontal != isHorizontal {
+            isHorizontal = nextHorizontal
+            viewModel.isHorizontal = nextHorizontal
+            let nextSize = computeWindowSize(horizontal: nextHorizontal)
+            winW = Double(nextSize.width)
+            winH = Double(nextSize.height)
+            resolved = WindowPlacementHelper.resolvePlacement(
+                savedLeft: winX,
+                savedTop: winY,
+                windowWidth: winW,
+                windowHeight: winH,
+                snapToEdge: currentSettings.snapToEdge,
+                preferredEdge: resolved.edge,
+                workAreas: layout.workAreas,
+                primaryWorkArea: layout.primaryWorkArea
+            )
+            layoutDiscsAndResizeWindow()
+        }
+
         winX = resolved.left; targetX = resolved.left
         winY = resolved.top; targetY = resolved.top
         currentEdge = resolved.edge
-        applyPanelFrame(x: winX, y: winY, w: winW, h: winH)
+        surfaceEdge = resolved.edge
+        previewEdge = resolved.edge
+        allowWallClip = resolved.edge != .none
+        adhesion = resolved.edge == .none ? 0.0 : 1.0; adhesionTarget = adhesion
+        wallAnchor = allowWallClip ? 1.0 : 0.0; wallAnchorTarget = wallAnchor
+        wallTether = allowWallClip ? 1.0 : 0.0; wallTetherTarget = wallTether
+        clearBridgeState(immediate: true)
+        applyPanelFrame(x: winX, y: winY, w: winW, h: winH, layout: layout)
         pushSurfaceVisuals()
     }
 
@@ -1076,41 +1491,64 @@ final class FloatingDockController {
     }
 
     private func triggerShimmer() {
+        guard !reduceMotion else {
+            shimmerProgress = -1.0
+            return
+        }
         shimmerProgress = 0.0
     }
 
-    private func updateSpecular(from pt: CGPoint) {
-        let margin = WindowPlacementHelper.shadowMargin
-        let bw = max(1.0, winW - margin * 2.0)
-        let bh = max(1.0, winH - margin * 2.0)
+    private func updateSpecular(from ptInBody: CGPoint) {
+        let bw = max(1.0, Double(rootView.bounds.width))
+        let bh = max(1.0, Double(rootView.bounds.height))
         specTarget = CGPoint(
-            x: QuotaMath.clamp((Double(pt.x) - margin) / bw, min: 0.0, max: 1.0),
-            y: QuotaMath.clamp((Double(pt.y) - margin) / bh, min: 0.0, max: 1.0)
+            x: QuotaMath.clamp(Double(ptInBody.x) / bw, min: 0.0, max: 1.0),
+            y: QuotaMath.clamp(Double(ptInBody.y) / bh, min: 0.0, max: 1.0)
         )
     }
 
+    // MARK: - Display-Synchronized Render Loop
+
     private func ensureRenderLoop() {
-        guard renderTimer == nil else { return }
-        lastFrameTime = CFAbsoluteTimeGetCurrent()
-        renderTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.stepRenderFrame()
-            }
-        }
-        if let renderTimer {
-            RunLoop.main.add(renderTimer, forMode: .common)
+        guard displayLinkRef == nil && fallbackTimer == nil else { return }
+        frameClock.reset(now: ProcessInfo.processInfo.systemUptime)
+
+        if #available(macOS 14.0, *) {
+            let link = rootView.displayLink(target: self, selector: #selector(handleDisplayLinkTick(_:)))
+            link.add(to: .main, forMode: .common)
+            displayLinkRef = link
+        } else {
+            let timer = Timer(timeInterval: 1.0 / 60.0, target: self, selector: #selector(handleFallbackTimerTick(_:)), userInfo: nil, repeats: true)
+            RunLoop.main.add(timer, forMode: .common)
+            fallbackTimer = timer
         }
     }
 
     private func stopRenderLoop() {
-        renderTimer?.invalidate()
-        renderTimer = nil
+        if #available(macOS 14.0, *) {
+            (displayLinkRef as? CADisplayLink)?.invalidate()
+        }
+        displayLinkRef = nil
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+    }
+
+    @objc private func handleDisplayLinkTick(_ sender: AnyObject) {
+        stepRenderFrame()
+    }
+
+    @objc private func handleFallbackTimerTick(_ sender: Timer) {
+        stepRenderFrame()
     }
 
     private func stepRenderFrame() {
-        let now = CFAbsoluteTimeGetCurrent()
-        let dt = QuotaMath.clamp(now - lastFrameTime, min: 1.0 / 240.0, max: 1.0 / 30.0)
-        lastFrameTime = now
+        guard !isSteppingFrame else { return }
+        isSteppingFrame = true
+        defer { isSteppingFrame = false }
+
+        guard let dt = frameClock.advance(now: ProcessInfo.processInfo.systemUptime) else {
+            return
+        }
 
         let prevX = winX
         let prevY = winY
@@ -1134,11 +1572,18 @@ final class FloatingDockController {
         bridgeAmount += (bridgeTarget - bridgeAmount) * (1.0 - exp(-18.0 * dt))
         bridgeBulge += (bridgeBulgeTarget - bridgeBulge) * morphAlpha
 
+        // Re-evaluate progress-gated free-drag transitions (0.55 orientation flip & 0.80 liquid bridge)
+        // even when the user holds the pointer stationary at the screen edge.
+        if motionMode == .freeDrag {
+            let layout = captureScreenLayout()
+            updateDragTargets(lastCursorTopLeft, layout: layout)
+        }
+
         let targetShear: Double = bridgeConnected ? QuotaMath.clamp(-smoothVelY * 0.008, min: -6.5, max: 6.5) : 0.0
         bridgeShear += (targetShear - bridgeShear) * (1.0 - exp(-12.0 * dt))
 
         let specAlpha = 1.0 - exp(-12.0 * dt)
-        let targetSpecInt = isHovered ? 1.0 : 0.0
+        let targetSpecInt = (isHovered && !reduceMotion) ? 1.0 : 0.0
         specIntensity += (targetSpecInt - specIntensity) * specAlpha
         specPos = CGPoint(
             x: specPos.x + (specTarget.x - specPos.x) * CGFloat(specAlpha),
@@ -1152,7 +1597,7 @@ final class FloatingDockController {
             }
         }
 
-        if isHovered && motionMode == .idle {
+        if isHovered && motionMode == .idle && !reduceMotion {
             flowPhase += dt * 1.6
             breath += (1.0 - breath) * (1.0 - exp(-6.0 * dt))
         } else {
@@ -1190,7 +1635,9 @@ final class FloatingDockController {
             pushSurfaceVisuals()
         }
 
-        if motionMode == .idle && settledMorph && !isHovered && breath < 0.01 {
+        if motionMode == .idle && settledMorph && abs(breath - targetSpecInt) < 0.01
+            && abs(specPos.x - specTarget.x) < 0.002 && abs(specPos.y - specTarget.y) < 0.002
+        {
             stopRenderLoop()
         }
     }
@@ -1207,65 +1654,88 @@ final class FloatingDockController {
             bridgeShear: bridgeShear,
             wallGap: wallGap,
             adhesion: adhesion,
-            pullStretch: pullStretch,
+            pullStretch: reduceMotion ? 0.0 : pullStretch,
             collapse: collapse,
             flowAngleDeg: 0,
             flowStretch: 1.0,
-            flowPhase: flowPhase,
-            breathAmount: breath,
+            flowPhase: reduceMotion ? 0.0 : flowPhase,
+            breathAmount: reduceMotion ? 0.0 : breath,
             shadowElevation: shadowElevation,
             specularNormalized: specPos,
-            specularIntensity: specIntensity,
-            shimmerProgress: shimmerProgress
+            specularIntensity: reduceMotion ? 0.0 : specIntensity,
+            shimmerProgress: reduceMotion ? -1.0 : shimmerProgress
         ))
     }
 
-    // MARK: - macOS Coordinate Helpers
+    // MARK: - Multi-Screen Coordinate Helpers (P1-4)
 
-    private func primaryScreenHeight() -> Double {
-        Double(NSScreen.screens.first?.frame.height ?? 900)
-    }
-
-    private func currentCursorTopLeft() -> CGPoint {
-        let loc = NSEvent.mouseLocation
-        return CGPoint(x: loc.x, y: CGFloat(primaryScreenHeight()) - loc.y)
-    }
-
-    private func topLeftToCocoaRect(left: Double, top: Double, width: Double, height: Double) -> NSRect {
-        let primaryH = primaryScreenHeight()
-        return NSRect(x: left, y: primaryH - (top + height), width: width, height: height)
-    }
-
-    private func applyPanelFrame(x: Double, y: Double, w: Double, h: Double) {
-        let rect = topLeftToCocoaRect(left: x, top: y, width: w, height: h)
-        if abs(panel.frame.origin.x - rect.origin.x) > 0.05
-            || abs(panel.frame.origin.y - rect.origin.y) > 0.05
-            || abs(panel.frame.size.width - rect.size.width) > 0.05
-            || abs(panel.frame.size.height - rect.size.height) > 0.05
-        {
-            panel.setFrame(rect, display: true)
-            glassView.frame = rootView.bounds
-        }
-    }
-
-    private func getWorkAreasTopLeft() -> (areas: [RectBounds], primary: RectBounds) {
-        let primaryH = primaryScreenHeight()
-        var areas: [RectBounds] = []
-        var primary = RectBounds(left: 0, top: 25, width: 1440, height: 875)
-
-        for (idx, screen) in NSScreen.screens.enumerated() {
+    private func captureScreenLayout() -> ScreenLayoutSnapshot {
+        let snapshots = NSScreen.screens.map { screen in
+            let f = screen.frame
             let vf = screen.visibleFrame
-            let rect = RectBounds(
-                left: Double(vf.origin.x),
-                top: primaryH - Double(vf.origin.y + vf.size.height),
-                width: Double(vf.size.width),
-                height: Double(vf.size.height)
+            return ScreenFrameSnapshot(
+                frame: CocoaRect(x: Double(f.origin.x), y: Double(f.origin.y), width: Double(f.size.width), height: Double(f.size.height)),
+                visibleFrame: CocoaRect(x: Double(vf.origin.x), y: Double(vf.origin.y), width: Double(vf.size.width), height: Double(vf.size.height))
             )
-            areas.append(rect)
-            if idx == 0 {
-                primary = rect
-            }
         }
-        return (areas, primary)
+        return ScreenCoordinateConverter.buildLayout(screens: snapshots)
+    }
+
+    private func currentCursorTopLeft(referenceY: Double) -> CGPoint {
+        let loc = NSEvent.mouseLocation
+        let pt = ScreenCoordinateConverter.cocoaPointToTopLeft(
+            CocoaPoint(x: Double(loc.x), y: Double(loc.y)),
+            referenceY: referenceY
+        )
+        return CGPoint(x: pt.x, y: pt.y)
+    }
+
+    private func applyPanelFrame(x: Double, y: Double, w: Double, h: Double, layout providedLayout: ScreenLayoutSnapshot? = nil) {
+        let layout = providedLayout ?? captureScreenLayout()
+
+        // Interactive window tightly wraps the glass body (no 20pt shadow margin).
+        let bodyRect = LiquidGlassView.computeMorphBodyRect(
+            totalWidth: w,
+            totalHeight: h,
+            edge: surfaceEdge,
+            collapse: collapse,
+            wallAnchor: wallAnchor
+        )
+        bodyOffsetInSurface = bodyRect.origin
+
+        let bodyCocoa = ScreenCoordinateConverter.topLeftToCocoaRect(
+            left: x + Double(bodyRect.minX),
+            top: y + Double(bodyRect.minY),
+            width: Double(bodyRect.width),
+            height: Double(bodyRect.height),
+            referenceY: layout.referenceY
+        )
+        let panelRect = NSRect(x: bodyCocoa.x, y: bodyCocoa.y, width: bodyCocoa.width, height: bodyCocoa.height)
+
+        let surfaceCocoa = ScreenCoordinateConverter.topLeftToCocoaRect(
+            left: x,
+            top: y,
+            width: w,
+            height: h,
+            referenceY: layout.referenceY
+        )
+        let surfaceRect = NSRect(x: surfaceCocoa.x, y: surfaceCocoa.y, width: surfaceCocoa.width, height: surfaceCocoa.height)
+
+        if abs(panel.frame.origin.x - panelRect.origin.x) > 0.05
+            || abs(panel.frame.origin.y - panelRect.origin.y) > 0.05
+            || abs(panel.frame.size.width - panelRect.size.width) > 0.05
+            || abs(panel.frame.size.height - panelRect.size.height) > 0.05
+        {
+            panel.setFrame(panelRect, display: true)
+        }
+
+        if abs(surfacePanel.frame.origin.x - surfaceRect.origin.x) > 0.05
+            || abs(surfacePanel.frame.origin.y - surfaceRect.origin.y) > 0.05
+            || abs(surfacePanel.frame.size.width - surfaceRect.size.width) > 0.05
+            || abs(surfacePanel.frame.size.height - surfaceRect.size.height) > 0.05
+        {
+            surfacePanel.setFrame(surfaceRect, display: true)
+            glassView.frame = NSRect(origin: .zero, size: surfaceRect.size)
+        }
     }
 }

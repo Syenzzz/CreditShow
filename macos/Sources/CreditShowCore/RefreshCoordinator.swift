@@ -201,7 +201,7 @@ public final class RefreshCoordinator: @unchecked Sendable {
             && incoming.logonSessionId != nil && !incoming.logonSessionId!.isEmpty
             && previous!.logonSessionId != incoming.logonSessionId
 
-        let isTransientFailure = incoming.state == .error || incoming.state == .rateLimited || incoming.state == .unavailable
+        let isTransientFailure = incoming.state == .error || incoming.state == .rateLimited
         if isTransientFailure,
            let prev = previous,
            prev.hasQuotaData,

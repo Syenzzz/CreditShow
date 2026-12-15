@@ -113,6 +113,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var serviceOrder: [ServiceId]?
     public var antigravityPlanLabel: String?
     public var ignoredUpdateVersion: String?
+    public var codexExecutablePath: String?
+    public var agyExecutablePath: String?
+    public var claudeExecutablePath: String?
 
     public init(
         windowLeft: Double? = nil,
@@ -120,13 +123,16 @@ public struct AppSettings: Codable, Equatable, Sendable {
         windowWidth: Double = WindowPlacementHelper.dockWindowWidth,
         topmost: Bool = true,
         snapToEdge: Bool = true,
-        launchAtStartup: Bool = true,
+        launchAtStartup: Bool = false,
         dockedEdge: DockEdge = .right,
         autoRefreshMinutes: Int = 5,
         visibleServices: [ServiceId]? = nil,
         serviceOrder: [ServiceId]? = nil,
         antigravityPlanLabel: String? = nil,
-        ignoredUpdateVersion: String? = nil
+        ignoredUpdateVersion: String? = nil,
+        codexExecutablePath: String? = nil,
+        agyExecutablePath: String? = nil,
+        claudeExecutablePath: String? = nil
     ) {
         self.windowLeft = windowLeft
         self.windowTop = windowTop
@@ -140,6 +146,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.serviceOrder = serviceOrder
         self.antigravityPlanLabel = antigravityPlanLabel
         self.ignoredUpdateVersion = ignoredUpdateVersion
+        self.codexExecutablePath = codexExecutablePath
+        self.agyExecutablePath = agyExecutablePath
+        self.claudeExecutablePath = claudeExecutablePath
     }
 
     public init(from decoder: Decoder) throws {
@@ -149,13 +158,16 @@ public struct AppSettings: Codable, Equatable, Sendable {
         windowWidth = try c.decodeIfPresent(Double.self, forKey: .windowWidth) ?? WindowPlacementHelper.dockWindowWidth
         topmost = try c.decodeIfPresent(Bool.self, forKey: .topmost) ?? true
         snapToEdge = try c.decodeIfPresent(Bool.self, forKey: .snapToEdge) ?? true
-        launchAtStartup = try c.decodeIfPresent(Bool.self, forKey: .launchAtStartup) ?? true
+        launchAtStartup = try c.decodeIfPresent(Bool.self, forKey: .launchAtStartup) ?? false
         dockedEdge = try c.decodeIfPresent(DockEdge.self, forKey: .dockedEdge) ?? .right
         autoRefreshMinutes = try c.decodeIfPresent(Int.self, forKey: .autoRefreshMinutes) ?? 5
         visibleServices = try c.decodeIfPresent([ServiceId].self, forKey: .visibleServices)
         serviceOrder = try c.decodeIfPresent([ServiceId].self, forKey: .serviceOrder)
         antigravityPlanLabel = try c.decodeIfPresent(String.self, forKey: .antigravityPlanLabel)
         ignoredUpdateVersion = try c.decodeIfPresent(String.self, forKey: .ignoredUpdateVersion)
+        codexExecutablePath = try c.decodeIfPresent(String.self, forKey: .codexExecutablePath)
+        agyExecutablePath = try c.decodeIfPresent(String.self, forKey: .agyExecutablePath)
+        claudeExecutablePath = try c.decodeIfPresent(String.self, forKey: .claudeExecutablePath)
     }
 
     public static func normalizeServiceOrder(_ order: [ServiceId]?) -> [ServiceId] {
@@ -341,34 +353,24 @@ public enum WindowPlacementHelper {
         snapToEdge: Bool,
         currentlyHorizontal: Bool,
         workAreas: [RectBounds],
-        primaryWorkArea: RectBounds
+        primaryWorkArea: RectBounds,
+        previewEdge: DockEdge = .none
     ) -> (left: Double, top: Double, edge: DockEdge, isHorizontal: Bool) {
         let refW = currentlyHorizontal ? horizontalWindowWidth : verticalWindowWidth
         let refH = currentlyHorizontal ? horizontalWindowHeight : verticalWindowHeight
         let target = findBestWorkArea(left: centerX - refW / 2.0, top: centerY - refH / 2.0, width: refW, height: refH, workAreas: workAreas, primary: primaryWorkArea)
 
-        let bodyHalf = dockCardWidth / 2.0
-        let distLeft = max(0, (centerX - bodyHalf) - target.left)
-        let distRight = max(0, target.right - (centerX + bodyHalf))
-        let distTop = max(0, (centerY - bodyHalf) - target.top)
-        let distBottom = max(0, target.bottom - (centerY + bodyHalf))
-        let minVert = min(distTop, distBottom)
-        let minHoriz = min(distLeft, distRight)
-
-        let preferHorizontal = minVert <= verticalEdgeSnapThreshold && minVert < minHoriz
-        if !snapToEdge {
-            let freeW = preferHorizontal ? horizontalWindowWidth : verticalWindowWidth
-            let freeH = preferHorizontal ? horizontalWindowHeight : verticalWindowHeight
-            let freeLeft = clampX(centerX - freeW / 2.0, width: freeW, area: target)
-            let freeTop = clampY(centerY - freeH / 2.0, height: freeH, area: target)
-            return (freeLeft, freeTop, .none, preferHorizontal)
-        }
-
-        let edge: DockEdge
-        if preferHorizontal {
-            edge = distTop <= distBottom ? .top : .bottom
-        } else {
-            edge = distLeft <= distRight ? .left : .right
+        var edge = previewEdge
+        if edge == .none {
+            let half = dockCardWidth / 2.0
+            let distLeft = max(0, centerX - half - target.left)
+            let distRight = max(0, target.right - centerX - half)
+            let distTop = max(0, centerY - half - target.top)
+            let distBottom = max(0, target.bottom - centerY - half)
+            let minVert = min(distTop, distBottom)
+            edge = minVert <= verticalEdgeSnapThreshold && minVert < min(distLeft, distRight)
+                ? (distTop <= distBottom ? .top : .bottom)
+                : (distLeft <= distRight ? .left : .right)
         }
 
         let isHorizontal = isHorizontalEdge(edge)
@@ -376,6 +378,10 @@ public enum WindowPlacementHelper {
         let h = isHorizontal ? horizontalWindowHeight : verticalWindowHeight
         let rawLeft = clampX(centerX - w / 2.0, width: w, area: target)
         let rawTop = clampY(centerY - h / 2.0, height: h, area: target)
+        if !snapToEdge {
+            return (rawLeft, rawTop, .none, isHorizontal)
+        }
+
         let anchored = anchorToEdge(left: rawLeft, top: rawTop, width: w, height: h, edge: edge, area: target)
         return (anchored.left, anchored.top, anchored.edge, isHorizontal)
     }

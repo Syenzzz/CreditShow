@@ -1,0 +1,351 @@
+{
+  "semverComparisons": [
+    { "current": "1.0.3", "candidate": "1.1.0-beta.1", "expectedNewer": true },
+    { "current": "1.1.0-beta.1", "candidate": "1.1.0-beta.2", "expectedNewer": true },
+    { "current": "1.1.0-beta.2", "candidate": "1.1.0-beta.10", "expectedNewer": true },
+    { "current": "1.1.0-beta.1", "candidate": "1.1.0", "expectedNewer": true },
+    { "current": "1.1.0", "candidate": "1.1.0", "expectedNewer": false },
+    { "current": "1.1.0", "candidate": "1.0.3", "expectedNewer": false },
+    { "current": "1.1.0", "candidate": "1.1.0+build.42", "expectedNewer": false }
+  ],
+  "cases": [
+    {
+      "id": "stable-103-ignores-beta-prerelease-true",
+      "currentVersion": "1.0.3",
+      "manifest": {
+        "statusCode": 200,
+        "bodyJson": {
+          "tag_name": "v1.1.0-beta.1",
+          "name": "CreditShow v1.1.0-beta.1",
+          "draft": false,
+          "prerelease": true,
+          "assets": [
+            {
+              "name": "CreditShow-v1.1.0-beta.1-win-x64.zip",
+              "size": 1024,
+              "browser_download_url": "https://github.com/Syenzzz/CreditShow/releases/download/v1.1.0-beta.1/CreditShow-v1.1.0-beta.1-win-x64.zip"
+            },
+            {
+              "name": "CreditShow-v1.1.0-beta.1-macos-universal.zip",
+              "size": 2048,
+              "browser_download_url": "https://github.com/Syenzzz/CreditShow/releases/download/v1.1.0-beta.1/CreditShow-v1.1.0-beta.1-macos-universal.zip"
+            }
+          ]
+        }
+      },
+      "api": {
+        "statusCode": 200,
+        "bodyJson": {
+          "tag_name": "v1.1.0-beta.1",
+          "name": "CreditShow v1.1.0-beta.1",
+          "draft": false,
+          "prerelease": true,
+          "assets": []
+        }
+      },
+      "webRedirect": {
+        "statusCode": 404,
+        "finalUrl": null
+      },
+      "expectedStatus": "upToDate",
+      "expectedTag": null,
+      "expectedVersion": null
+    },
+    {
+      "id": "stable-103-ignores-beta-prerelease-false",
+      "currentVersion": "1.0.3",
+      "manifest": {
+        "statusCode": 200,
+        "bodyJson": {
+          "tag_name": "v1.1.0-beta.1",
+          "name": "CreditShow v1.1.0-beta.1",
+          "draft": false,
+          "prerelease": false,
+          "assets": []
+        }
+      },
+      "api": {
+        "statusCode": 200,
+        "bodyJson": {
+          "tag_name": "v1.1.0-beta.1",
+          "name": "CreditShow v1.1.0-beta.1",
+          "draft": false,
+          "prerelease": false,
+          "assets": []
+        }
+      },
+      "webRedirect": {
+        "statusCode": 404,
+        "finalUrl": null
+      },
+      "expectedStatus": "upToDate",
+      "expectedTag": null,
+      "expectedVersion": null
+    },
+    {
+      "id": "stable-103-ignores-beta-prerelease-missing",
+      "currentVersion": "1.0.3",
+      "manifest": {
+        "statusCode": 404,
+        "bodyText": ""
+      },
+      "api": {
+        "statusCode": 200,
+        "bodyJson": {
+          "tag_name": "v1.1.0-beta.1",
+          "name": "CreditShow v1.1.0-beta.1",
+          "draft": false,
+          "assets": []
+        }
+      },
+      "webRedirect": {
+        "statusCode": 404,
+        "finalUrl": null
+      },
+      "expectedStatus": "upToDate",
+      "expectedTag": null,
+      "expectedVersion": null
+    },
+    {
+      "id": "stable-103-corrupt-manifest-api-403-redirect-beta",
+      "currentVersion": "1.0.3",
+      "manifest": {
+        "statusCode": 200,
+        "bodyText": "{corrupted-json"
+      },
+      "api": {
+        "statusCode": 403,
+        "bodyText": "{\"message\":\"API rate limit exceeded\"}"
+      },
+      "webRedirect": {
+        "statusCode": 200,
+        "finalUrl": "https://github.com/Syenzzz/CreditShow/releases/tag/v1.1.0-beta.1"
+      },
+      "expectedStatus": "upToDate",
+      "expectedTag": null,
+      "expectedVersion": null
+    },
+    {
+      "id": "stable-103-corrupt-manifest-api-429-redirect-beta",
+      "currentVersion": "1.0.3",
+      "manifest": {
+        "statusCode": 200,
+        "bodyText": "<html>not-a-manifest</html>"
+      },
+      "api": {
+        "statusCode": 429,
+        "bodyText": "{\"message\":\"Too Many Requests\"}"
+      },
+      "webRedirect": {
+        "statusCode": 200,
+        "finalUrl": "https://github.com/Syenzzz/CreditShow/releases/tag/v1.1.0-beta.1"
+      },
+      "expectedStatus": "upToDate",
+      "expectedTag": null,
+      "expectedVersion": null
+    },
+    {
+      "id": "stable-103-upgrades-to-stable-110-via-manifest",
+      "currentVersion": "1.0.3",
+      "manifest": {
+        "statusCode": 200,
+        "bodyJson": {
+          "tag_name": "v1.1.0",
+          "name": "CreditShow v1.1.0",
+          "body": "Stable release",
+          "html_url": "https://github.com/Syenzzz/CreditShow/releases/tag/v1.1.0",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "CreditShow-v1.1.0-win-x64.zip",
+              "size": 4096,
+              "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+              "browser_download_url": "https://github.com/Syenzzz/CreditShow/releases/download/v1.1.0/CreditShow-v1.1.0-win-x64.zip"
+            },
+            {
+              "name": "CreditShow-v1.1.0-macos-universal.zip",
+              "size": 8192,
+              "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+              "browser_download_url": "https://github.com/Syenzzz/CreditShow/releases/download/v1.1.0/CreditShow-v1.1.0-macos-universal.zip"
+            }
+          ]
+        }
+      },
+      "api": {
+        "statusCode": 403,
+        "bodyText": ""
+      },
+      "webRedirect": {
+        "statusCode": 404,
+        "finalUrl": null
+      },
+      "expectedStatus": "updateAvailable",
+      "expectedTag": "v1.1.0",
+      "expectedVersion": "1.1.0"
+    },
+    {
+      "id": "stable-103-upgrades-to-stable-110-via-web-redirect",
+      "currentVersion": "1.0.3",
+      "manifest": {
+        "statusCode": 404,
+        "bodyText": ""
+      },
+      "api": {
+        "statusCode": 429,
+        "bodyText": "{\"message\":\"Too Many Requests\"}"
+      },
+      "webRedirect": {
+        "statusCode": 200,
+        "finalUrl": "https://github.com/Syenzzz/CreditShow/releases/tag/v1.1.0"
+      },
+      "expectedStatus": "updateAvailable",
+      "expectedTag": "v1.1.0",
+      "expectedVersion": "1.1.0"
+    },
+    {
+      "id": "beta-110b1-upgrades-to-stable-110",
+      "currentVersion": "1.1.0-beta.1",
+      "manifest": {
+        "statusCode": 404,
+        "bodyText": ""
+      },
+      "api": {
+        "statusCode": 200,
+        "bodyJson": {
+          "tag_name": "v1.1.0",
+          "name": "CreditShow v1.1.0",
+          "body": "Stable release",
+          "html_url": "https://github.com/Syenzzz/CreditShow/releases/tag/v1.1.0",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "CreditShow-v1.1.0-win-x64.zip",
+              "size": 4096,
+              "browser_download_url": "https://github.com/Syenzzz/CreditShow/releases/download/v1.1.0/CreditShow-v1.1.0-win-x64.zip"
+            },
+            {
+              "name": "CreditShow-v1.1.0-macos-universal.zip",
+              "size": 8192,
+              "browser_download_url": "https://github.com/Syenzzz/CreditShow/releases/download/v1.1.0/CreditShow-v1.1.0-macos-universal.zip"
+            }
+          ]
+        }
+      },
+      "webRedirect": {
+        "statusCode": 404,
+        "finalUrl": null
+      },
+      "expectedStatus": "updateAvailable",
+      "expectedTag": "v1.1.0",
+      "expectedVersion": "1.1.0"
+    },
+    {
+      "id": "beta-110b1-ignores-newer-beta-110b2",
+      "currentVersion": "1.1.0-beta.1",
+      "manifest": {
+        "statusCode": 404,
+        "bodyText": ""
+      },
+      "api": {
+        "statusCode": 200,
+        "bodyJson": {
+          "tag_name": "v1.1.0-beta.2",
+          "name": "CreditShow v1.1.0-beta.2",
+          "draft": false,
+          "prerelease": true,
+          "assets": []
+        }
+      },
+      "webRedirect": {
+        "statusCode": 404,
+        "finalUrl": null
+      },
+      "expectedStatus": "upToDate",
+      "expectedTag": null,
+      "expectedVersion": null
+    },
+    {
+      "id": "stable-110-ignores-same-version-110",
+      "currentVersion": "1.1.0",
+      "manifest": {
+        "statusCode": 200,
+        "bodyJson": {
+          "tag_name": "v1.1.0",
+          "name": "CreditShow v1.1.0",
+          "draft": false,
+          "prerelease": false,
+          "assets": []
+        }
+      },
+      "api": {
+        "statusCode": 404,
+        "bodyText": ""
+      },
+      "webRedirect": {
+        "statusCode": 404,
+        "finalUrl": null
+      },
+      "expectedStatus": "upToDate",
+      "expectedTag": "v1.1.0",
+      "expectedVersion": "1.1.0"
+    },
+    {
+      "id": "stable-110-ignores-older-version-103",
+      "currentVersion": "1.1.0",
+      "manifest": {
+        "statusCode": 200,
+        "bodyJson": {
+          "tag_name": "v1.0.3",
+          "name": "CreditShow v1.0.3",
+          "draft": false,
+          "prerelease": false,
+          "assets": []
+        }
+      },
+      "api": {
+        "statusCode": 404,
+        "bodyText": ""
+      },
+      "webRedirect": {
+        "statusCode": 404,
+        "finalUrl": null
+      },
+      "expectedStatus": "upToDate",
+      "expectedTag": "v1.0.3",
+      "expectedVersion": "1.0.3"
+    },
+    {
+      "id": "stable-110-ignores-draft-120",
+      "currentVersion": "1.1.0",
+      "manifest": {
+        "statusCode": 200,
+        "bodyJson": {
+          "tag_name": "v1.2.0",
+          "name": "CreditShow v1.2.0",
+          "draft": true,
+          "prerelease": false,
+          "assets": []
+        }
+      },
+      "api": {
+        "statusCode": 200,
+        "bodyJson": {
+          "tag_name": "v1.2.0",
+          "name": "CreditShow v1.2.0",
+          "draft": true,
+          "prerelease": false,
+          "assets": []
+        }
+      },
+      "webRedirect": {
+        "statusCode": 404,
+        "finalUrl": null
+      },
+      "expectedStatus": "upToDate",
+      "expectedTag": null,
+      "expectedVersion": null
+    }
+  ]
+}

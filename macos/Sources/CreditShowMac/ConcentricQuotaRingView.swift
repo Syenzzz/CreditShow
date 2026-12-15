@@ -81,9 +81,12 @@ final class ConcentricQuotaRingView: NSView {
             displayInner = 0
         }
 
-        if abs(targetOuter - displayOuter) >= 0.0008 || abs(targetInner - displayInner) >= 0.0008 {
+        let changed = abs(targetOuter - displayOuter) >= 0.0008 || abs(targetInner - displayInner) >= 0.0008
+        if changed && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             startAnimation()
         } else {
+            displayOuter = targetOuter
+            displayInner = targetInner
             stopAnimation()
         }
         needsDisplay = true

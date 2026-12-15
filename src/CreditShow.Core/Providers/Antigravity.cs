@@ -478,6 +478,15 @@ public sealed class AntigravityProvider : IQuotaProvider
         return deduped;
     }
 
+    // The same group name can describe independent pools. Keep display identity aligned with deduplication.
+    public static string GetPoolKey(QuotaGroupSnapshot group)
+    {
+        var explicitIds = group.Windows.Count > 0 && group.Windows.All(w => !string.IsNullOrWhiteSpace(w.RawId) && !w.RawId.StartsWith("bucket-", StringComparison.Ordinal));
+        return explicitIds
+            ? "buckets:" + string.Join('|', group.Windows.Select(w => w.RawId!).OrderBy(static s => s, StringComparer.OrdinalIgnoreCase))
+            : $"id:{group.Id}";
+    }
+
     private static List<QuotaGroupSnapshot> DeduplicateSharedGroups(List<QuotaGroupSnapshot> groups)
     {
         var byKey = new Dictionary<string, QuotaGroupSnapshot>(StringComparer.OrdinalIgnoreCase);
@@ -485,10 +494,7 @@ public sealed class AntigravityProvider : IQuotaProvider
 
         foreach (var g in groups)
         {
-            var hasExplicitSharedBucketIds = g.Windows.Count > 0 && g.Windows.All(w => !string.IsNullOrWhiteSpace(w.RawId) && !w.RawId.StartsWith("bucket-", StringComparison.Ordinal));
-            var key = hasExplicitSharedBucketIds
-                ? "buckets:" + string.Join('|', g.Windows.Select(w => w.RawId!).OrderBy(static s => s, StringComparer.OrdinalIgnoreCase))
-                : $"id:{g.Id}";
+            var key = GetPoolKey(g);
 
             if (!byKey.TryGetValue(key, out var existing))
             {

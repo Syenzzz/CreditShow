@@ -6,14 +6,31 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-windows:
-    runs-on: windows-latest
+  validate-tag:
+    runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.parse.outputs.tag }}
+      version: ${{ steps.parse.outputs.version }}
+      short_version: ${{ steps.parse.outputs.short_version }}
+      bundle_version: ${{ steps.parse.outputs.bundle_version }}
+      is_prerelease: ${{ steps.parse.outputs.is_prerelease }}
+      make_latest: ${{ steps.parse.outputs.make_latest }}
+      channel: ${{ steps.parse.outputs.channel }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate and parse release tag
+        id: parse
+        run: |
+          python3 scripts/parse-release-tag.py "${GITHUB_REF_NAME}" --format github-output | tee -a "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: [validate-tag]
+    runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -23,15 +40,6 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Extract version from tag
-        id: meta
-        shell: pwsh
-        run: |
-          $tag = $env:GITHUB_REF_NAME
-          $ver = $tag.TrimStart('v', 'V')
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-
       - name: Run tests
         shell: pwsh
         run: dotnet run --project tests/CreditShow.Tests/CreditShow.Tests.csproj -c Release
@@ -39,8 +47,8 @@ jobs:
       - name: Publish self-contained win-x64
         shell: pwsh
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ needs.validate-tag.outputs.tag }}"
+          $ver = "${{ needs.validate-tag.outputs.version }}"
           $repo = "${{ github.repository }}"
           $stage = "dist/CreditShow-$tag-win-x64"
           $fxStage = "dist/CreditShow-$tag-win-x64-framework"
@@ -120,12 +128,13 @@ jobs:
         with:
           name: windows-release
           path: |
-            dist/CreditShow-${{ steps.meta.outputs.tag }}-win-x64.zip
-            dist/CreditShow-${{ steps.meta.outputs.tag }}-win-x64-framework.zip
-            dist/patch-${{ steps.meta.outputs.tag }}-x64.zip
+            dist/CreditShow-${{ needs.validate-tag.outputs.tag }}-win-x64.zip
+            dist/CreditShow-${{ needs.validate-tag.outputs.tag }}-win-x64-framework.zip
+            dist/patch-${{ needs.validate-tag.outputs.tag }}-x64.zip
             dist/win-meta.json
 
   build-macos:
+    needs: [validate-tag]
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -135,17 +144,31 @@ jobs:
         working-directory: macos
         run: swift test
 
-      - name: Package macOS Universal .app
+      - name: Package macOS Universal .app once and verify exact uploaded ZIP (ARM64)
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          VER="${TAG#v}"
-          VER="${VER#V}"
+          set -euo pipefail
+          TAG="${{ needs.validate-tag.outputs.tag }}"
+          VER="${{ needs.validate-tag.outputs.version }}"
           REPO="${GITHUB_REPOSITORY}"
           bash macos/scripts/package-app.sh --version "$VER" --output dist-mac
           ZIP_NAME="CreditShow-${TAG}-macos-universal.zip"
           ZIP_PATH="dist-mac/${ZIP_NAME}"
           SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
           SIZE="$(stat -f%z "$ZIP_PATH")"
+
+          # Unpack the exact ZIP that will be uploaded into a clean empty directory and run full smoke tests
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          ditto -xk "$ZIP_PATH" "$VERIFY_DIR/unpacked"
+          bash macos/scripts/smoke-test.sh "$VERIFY_DIR/unpacked/CreditShow.app" preview-output --expected-version "$VER"
+
+          # Confirm ZIP was never modified after testing
+          AFTER_SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
+          if [[ "$SHA256" != "$AFTER_SHA256" ]]; then
+            echo "Release ZIP digest changed after verification!" >&2
+            exit 1
+          fi
+
           cat > dist-mac/mac-meta.json <<EOF
           {
             "name": "${ZIP_NAME}",
@@ -160,12 +183,61 @@ jobs:
         with:
           name: macos-release
           path: |
-            dist-mac/CreditShow-*-macos-universal.zip
+            dist-mac/CreditShow-${{ needs.validate-tag.outputs.tag }}-macos-universal.zip
             dist-mac/mac-meta.json
 
+      - name: Upload ARM64 smoke report and previews
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-arm64-previews
+          path: preview-output/
+          if-no-files-found: warn
+
+  verify-macos-intel:
+    needs: [validate-tag, build-macos]
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download exact macOS Universal release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-release
+          path: dist-mac-intel
+
+      - name: Verify SHA256 and run Intel smoke tests on same ZIP
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.validate-tag.outputs.tag }}"
+          VER="${{ needs.validate-tag.outputs.version }}"
+          ZIP_PATH="dist-mac-intel/CreditShow-${TAG}-macos-universal.zip"
+          EXPECTED_SHA="$(python3 -c 'import json; d=json.load(open("dist-mac-intel/mac-meta.json")); print(d["digest"].split(":",1)[1])')"
+          ACTUAL_SHA="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
+          if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+            echo "Intel artifact SHA256 mismatch: expected=$EXPECTED_SHA actual=$ACTUAL_SHA" >&2
+            exit 1
+          fi
+
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          ditto -xk "$ZIP_PATH" "$VERIFY_DIR/unpacked"
+          bash macos/scripts/smoke-test.sh "$VERIFY_DIR/unpacked/CreditShow.app" preview-output-intel --expected-version "$VER" --skip-previews
+
+      - name: Upload Intel smoke report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-intel-report
+          path: preview-output-intel/
+          if-no-files-found: warn
+
   publish-release:
-    needs: [build-windows, build-macos]
+    needs: [validate-tag, build-windows, build-macos, verify-macos-intel]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download Windows assets
         uses: actions/download-artifact@v4
@@ -179,20 +251,38 @@ jobs:
           name: macos-release
           path: release-dist
 
-      - name: Build unified multi-platform latest.json
+      - name: Build unified multi-platform latest.json and release notes
         run: |
           python3 - <<'PY'
-          import datetime, json, os
+          import datetime, json
 
-          tag = "${{ needs.build-windows.outputs.tag }}"
-          ver = "${{ needs.build-windows.outputs.version }}"
+          tag = "${{ needs.validate-tag.outputs.tag }}"
+          ver = "${{ needs.validate-tag.outputs.version }}"
+          is_prerelease = "${{ needs.validate-tag.outputs.is_prerelease }}" == "true"
           repo = "${{ github.repository }}"
-          notes = "增加了一些功能 or 修复了一些bug"
 
           with open("release-dist/win-meta.json", "r", encoding="utf-8") as f:
               win = json.load(f)
           with open("release-dist/mac-meta.json", "r", encoding="utf-8") as f:
               mac = json.load(f)
+
+          if is_prerelease:
+              notes = "\n".join([
+                  f"## CreditShow {tag}（社区测试版 / Pre-release）",
+                  "",
+                  "- **正式渠道隔离**：本版本为预发布测试版，不会触发 Windows 正式版（如 `v1.0.3`）的自动更新提示。",
+                  "- **macOS 签名与安装说明**：当前 macOS Universal（Apple Silicon + Intel，macOS 13+）安装包仅使用本地 ad-hoc 签名，**未经过 Apple Developer ID 签名与公证（Notarization）**。",
+                  f"- **可信下载来源**：请仅从 GitHub Releases 官方页面（`https://github.com/{repo}/releases/tag/{tag}`）获取并核对 SHA-256（`{mac['digest']}`）。",
+                  "- **手动安装与更新**：将解压后的 `CreditShow.app` 拖入 `/Applications` 后再运行；若 macOS Gatekeeper 拦截，需自行确认来源后右键打开或执行 `xattr -dr com.apple.quarantine /Applications/CreditShow.app`。macOS 测试版暂禁用应用内自动替换，后续版本请前往发布页手动下载。",
+              ])
+          else:
+              notes = "\n".join([
+                  f"## CreditShow {tag}",
+                  "",
+                  f"- **可信下载来源**：`https://github.com/{repo}/releases/tag/{tag}`",
+                  f"- **Windows (win-x64)**：`{win['asset']['name']}`（`{win['asset']['digest']}`）",
+                  f"- **macOS Universal (arm64 + x86_64, macOS 13+)**：`{mac['name']}`（`{mac['digest']}`），当前为 ad-hoc 签名（未经 Apple 公证），建议移至 `/Applications` 手动安装。",
+              ])
 
           manifest = {
               "tag_name": tag,
@@ -200,7 +290,7 @@ jobs:
               "body": notes,
               "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
               "draft": False,
-              "prerelease": "-" in ver,
+              "prerelease": is_prerelease,
               "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "patch_package": win["patch_package"],
               "framework_package": win["framework_package"],
@@ -222,9 +312,12 @@ jobs:
         with:
           body_path: release-dist/release-notes.txt
           generate_release_notes: false
+          prerelease: ${{ needs.validate-tag.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.validate-tag.outputs.make_latest }}
+          fail_on_unmatched_files: true
           files: |
-            release-dist/CreditShow-${{ needs.build-windows.outputs.tag }}-win-x64.zip
-            release-dist/CreditShow-${{ needs.build-windows.outputs.tag }}-win-x64-framework.zip
-            release-dist/patch-${{ needs.build-windows.outputs.tag }}-x64.zip
-            release-dist/CreditShow-${{ needs.build-windows.outputs.tag }}-macos-universal.zip
+            release-dist/CreditShow-${{ needs.validate-tag.outputs.tag }}-win-x64.zip
+            release-dist/CreditShow-${{ needs.validate-tag.outputs.tag }}-win-x64-framework.zip
+            release-dist/patch-${{ needs.validate-tag.outputs.tag }}-x64.zip
+            release-dist/CreditShow-${{ needs.validate-tag.outputs.tag }}-macos-universal.zip
             release-dist/latest.json

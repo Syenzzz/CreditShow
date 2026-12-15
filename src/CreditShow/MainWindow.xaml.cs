@@ -1,4 +1,3 @@
-using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -12,6 +11,7 @@ using System.Windows.Threading;
 using CreditShow.Controls;
 using CreditShow.Core;
 using CreditShow.ViewModels;
+using static CreditShow.DockMotion;
 using Forms = System.Windows.Forms;
 using WpfKeyEventArgs = System.Windows.Input.KeyEventArgs;
 using WpfMenuItem = System.Windows.Controls.MenuItem;
@@ -89,12 +89,12 @@ public partial class MainWindow : Window
     private double[] _dragOrderSlotTops = [];
     private double _dragOrderOffsetY;
     private bool _isDraggingOrderRow;
+    private bool _orderSavePending;
     private bool _isHovered;
     private bool _renderHooked;
     private bool _snapImpactPlayed;
     private DispatcherTimer? _copyAgyResetTimer;
-    private long _lastRenderTicks;
-    private TimeSpan _lastRenderingTime = TimeSpan.MinValue;
+    private AnimationFrameClock _frameClock;
     private nint _hwnd;
 
     // Cached monitor geometry and pixel bounds to avoid per-frame GDI/DPI enumeration and redundant SetWindowPos.
@@ -196,7 +196,7 @@ public partial class MainWindow : Window
         UpdateTransformOrigin(_surfaceEdge, _wallAnchor);
         PushSurfaceVisuals();
 
-        _viewModel.Discs.CollectionChanged += Discs_CollectionChanged;
+        _viewModel.DiscsRebuilt += UpdateDockSize;
         _viewModel.PropertyChanged += ViewModel_PropertyChanged;
 
         Loaded += (_, _) => ApplyResolvedPlacement(animate: false);
@@ -204,7 +204,7 @@ public partial class MainWindow : Window
         {
             ResetCopyAgyInstallFeedback();
             StopRenderLoop();
-            _viewModel.Discs.CollectionChanged -= Discs_CollectionChanged;
+            _viewModel.DiscsRebuilt -= UpdateDockSize;
             _viewModel.PropertyChanged -= ViewModel_PropertyChanged;
         };
     }
@@ -364,6 +364,17 @@ public partial class MainWindow : Window
             ServiceOrder = settings.ServiceOrder,
             VisibleServices = settings.VisibleServices
         };
+        if (_isDraggingOrderRow)
+        {
+            _orderSavePending = true;
+            return;
+        }
+
+        SaveServiceOrder();
+    }
+
+    private void SaveServiceOrder()
+    {
         if (IsLoaded && double.IsFinite(_winX) && double.IsFinite(_winY))
         {
             PersistPlacement();
@@ -483,7 +494,7 @@ public partial class MainWindow : Window
         PushSurfaceVisuals();
     }
 
-    private void Discs_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    private void UpdateDockSize()
     {
         var size = ComputeWindowSize(_isHorizontal);
         if (Math.Abs(size.Width - _winW) < 0.1 && Math.Abs(size.Height - _winH) < 0.1)
@@ -688,9 +699,11 @@ public partial class MainWindow : Window
         _pressCursorDip = GetCursorDip();
 
         UpdateSpecularFromWindowPoint(e.GetPosition(this));
-        // Gentle tactile liquid press cushion
-        _scaleVelX -= 0.45;
-        _scaleVelY -= 0.45;
+        if (SystemParameters.ClientAreaAnimation)
+        {
+            _scaleVelX -= 0.45;
+            _scaleVelY -= 0.45;
+        }
         EnsureRenderLoop();
     }
 
@@ -911,7 +924,7 @@ public partial class MainWindow : Window
         _previewEdge = preview;
         var wantHorizontal = WindowPlacementHelper.IsHorizontalEdge(preview);
         // Pivot the underlying window orientation only once rounded and centered into an orb so there is zero visual snap.
-        if (wantHorizontal != _isHorizontal && _collapse >= 0.55 && _wallAnchor < 0.15)
+        if (wantHorizontal != _isHorizontal && _collapse >= LiquidGlassSurface.OrbCollapseThreshold && _wallAnchor < 0.15)
         {
             SwapOrientationUnderOrb(wantHorizontal, centerX, centerY);
         }
@@ -1127,11 +1140,10 @@ public partial class MainWindow : Window
         var centerY = _winY + _winH / 2.0;
         var releasedFromFreeDrag = _motionMode == MotionMode.FreeDrag;
 
-        var leadX = releasedFromFreeDrag && animate ? Math.Clamp(_smoothVelX * 0.065, -56.0, 56.0) : 0.0;
-        var leadY = releasedFromFreeDrag && animate ? Math.Clamp(_smoothVelY * 0.065, -56.0, 56.0) : 0.0;
+        // Velocity carries into the spring, but must not select a different edge or monitor.
         var (left, top, edge, horizontal) = WindowPlacementHelper.SnapAfterDragOriented(
-            (releasedFromFreeDrag ? _targetX + _winW / 2.0 : centerX) + leadX,
-            (releasedFromFreeDrag ? _targetY + _winH / 2.0 : centerY) + leadY,
+            releasedFromFreeDrag ? _targetX + _winW / 2.0 : centerX,
+            releasedFromFreeDrag ? _targetY + _winH / 2.0 : centerY,
             vertSize.Width,
             vertSize.Height,
             horizSize.Width,
@@ -1139,7 +1151,8 @@ public partial class MainWindow : Window
             _currentSettings.SnapToEdge,
             _isHorizontal,
             areas,
-            primary);
+            primary,
+            releasedFromFreeDrag ? _previewEdge : DockEdge.None);
 
         if (horizontal != _isHorizontal)
         {
@@ -1384,12 +1397,6 @@ public partial class MainWindow : Window
         };
     }
 
-    private static double LerpAngleDeg(double current, double target, double t)
-    {
-        var delta = ((target - current + 540.0) % 360.0) - 180.0;
-        return current + delta * t;
-    }
-
     private void TriggerShimmer()
     {
         _shimmerProgress = SystemParameters.ClientAreaAnimation ? 0.0 : -1.0;
@@ -1447,8 +1454,7 @@ public partial class MainWindow : Window
         }
 
         _renderHooked = true;
-        _lastRenderTicks = Stopwatch.GetTimestamp();
-        _lastRenderingTime = TimeSpan.MinValue;
+        _frameClock.Start();
         CompositionTarget.Rendering += OnCompositionRendering;
     }
 
@@ -1467,21 +1473,10 @@ public partial class MainWindow : Window
 
     private void OnCompositionRendering(object? sender, EventArgs e)
     {
-        // Deduplicate duplicate Rendering ticks fired for the same compositor frame timestamp.
-        if (e is RenderingEventArgs args)
+        if (e is not RenderingEventArgs args || !_frameClock.TryAdvance(args.RenderingTime, out var dt))
         {
-            if (args.RenderingTime == _lastRenderingTime)
-            {
-                return;
-            }
-
-            _lastRenderingTime = args.RenderingTime;
+            return;
         }
-
-        var now = Stopwatch.GetTimestamp();
-        var dt = (now - _lastRenderTicks) / (double)Stopwatch.Frequency;
-        _lastRenderTicks = now;
-        dt = Math.Clamp(dt, 1.0 / 240.0, 1.0 / 30.0);
 
         var animate = SystemParameters.ClientAreaAnimation;
         var wallAnchorStepped = false;
@@ -1533,7 +1528,7 @@ public partial class MainWindow : Window
                     var targetAngle = Math.Atan2(_smoothVelY, _smoothVelX) * (180.0 / Math.PI);
                     _flowAngleDeg = _flowStretch < 1.004
                         ? targetAngle
-                        : LerpAngleDeg(_flowAngleDeg, targetAngle, 1.0 - Math.Exp(-22.0 * dt));
+                        : LerpAxisDegrees(_flowAngleDeg, targetAngle, 1.0 - Math.Exp(-22.0 * dt));
                 }
 
                 var sx = Math.Clamp(0.5 - _smoothVelX / 2200.0, 0.14, 0.86);
@@ -1572,7 +1567,7 @@ public partial class MainWindow : Window
                 var targetAngle = Math.Atan2(_winVelY, _winVelX) * (180.0 / Math.PI);
                 _flowAngleDeg = _flowStretch < 1.004
                     ? targetAngle
-                    : LerpAngleDeg(_flowAngleDeg, targetAngle, 1.0 - Math.Exp(-22.0 * dt));
+                    : LerpAxisDegrees(_flowAngleDeg, targetAngle, 1.0 - Math.Exp(-22.0 * dt));
             }
 
             var signedGap = SignedDistanceToTargetWall(_winX, _winY, _targetX, _targetY, _currentEdge);
@@ -1725,10 +1720,11 @@ public partial class MainWindow : Window
             _specPos.X + (_specTarget.X - _specPos.X) * specFollow,
             _specPos.Y + (_specTarget.Y - _specPos.Y) * specFollow);
 
-        var wantBreath = SystemParameters.ClientAreaAnimation
+        var wantBreath = animate
             ? (_motionMode != MotionMode.Idle ? 1.0 : (_isHovered && _currentEdge != DockEdge.None ? 0.52 : 0.0))
             : 0.0;
-        _breath += (wantBreath - _breath) * (1.0 - Math.Exp(-5.5 * dt));
+        var breathRate = _motionMode == MotionMode.Idle ? 9.5 : 5.5;
+        _breath += (wantBreath - _breath) * (1.0 - Math.Exp(-breathRate * dt));
         if (_breath > 0.01 || _motionMode != MotionMode.Idle)
         {
             var phaseRate = _motionMode == MotionMode.Peeling ? 3.8 : (_motionMode != MotionMode.Idle ? 2.1 : 1.15);
@@ -1744,13 +1740,11 @@ public partial class MainWindow : Window
             }
         }
 
-        PushSurfaceVisuals();
-
         var settled = _motionMode == MotionMode.Idle
             && _shimmerProgress < 0.0
             && Math.Abs(_specIntensity - wantSpecular) < 0.008
             && Math.Abs(_specPos.X - _specTarget.X) < 0.002 && Math.Abs(_specPos.Y - _specTarget.Y) < 0.002
-            && _breath < 0.008
+            && Math.Abs(_breath - wantBreath) < 0.008
             && Math.Abs(_adhesion - _adhesionTarget) < 0.002 && Math.Abs(_adhesionVel) < 0.02
             && Math.Abs(_wallAnchor - _wallAnchorTarget) < 0.002 && Math.Abs(_wallAnchorVel) < 0.02
             && Math.Abs(_wallTether - _wallTetherTarget) < 0.002
@@ -1776,15 +1770,16 @@ public partial class MainWindow : Window
             _shadowElevation = _shadowTarget;
             _specIntensity = wantSpecular;
             _specPos = _specTarget;
-            _breath = 0.0;
+            _breath = wantBreath;
             if (_currentEdge == DockEdge.None)
             {
                 _surfaceEdge = DockEdge.None;
             }
 
-            PushSurfaceVisuals();
             StopRenderLoop();
         }
+
+        PushSurfaceVisuals();
     }
 
     private void PushSurfaceVisuals()
@@ -1818,12 +1813,10 @@ public partial class MainWindow : Window
             }
         }
         var cClamped = Math.Clamp(_collapse, 0.0, 1.0);
-        var condensing = _collapseTarget > 0.5;
-        var discFade = condensing
-            ? 1.0 - Math.Clamp(cClamped / 0.42, 0.0, 1.0)
-            : Math.Clamp((0.48 - cClamped) / 0.48, 0.0, 1.0);
-        var discOpacity = discFade <= 0.0 ? 0.0 : (condensing ? Math.Pow(discFade, 1.25) : discFade * discFade * (3.0 - 2.0 * discFade));
-        var discScale = 1.0 - (condensing ? 0.40 : 0.30) * cClamped;
+        // Use the same curve in both directions so an interrupted peel never flashes.
+        var discFade = 1.0 - Math.Clamp(cClamped / 0.45, 0.0, 1.0);
+        var discOpacity = discFade * discFade * (3.0 - 2.0 * discFade);
+        var discScale = 1.0 - 0.35 * cClamped;
         var emergeOffset = _allowWallClip ? (1.0 - discOpacity) * 4.2 * Math.Clamp(cClamped * 2.0, 0.0, 1.0) : 0.0;
         var emergeX = _surfaceEdge switch { DockEdge.Right => emergeOffset, DockEdge.Left => -emergeOffset, _ => 0.0 };
         var emergeY = _surfaceEdge switch { DockEdge.Bottom => emergeOffset, DockEdge.Top => -emergeOffset, _ => 0.0 };
@@ -1929,18 +1922,6 @@ public partial class MainWindow : Window
         DockEdge.Bottom => targetY - winY,
         _ => double.PositiveInfinity
     };
-
-    private static void StepSpring(ref double value, ref double velocity, double target, double stiffness, double damping, double dt)
-    {
-        var steps = dt > (1.0 / 120.0) ? 2 : 1;
-        var h = dt / steps;
-        for (var i = 0; i < steps; i++)
-        {
-            var force = (target - value) * stiffness - velocity * damping;
-            velocity += force * h;
-            value += velocity * h;
-        }
-    }
 
     private void ApplyWindowBoundsFast(double leftDip, double topDip, double widthDip, double heightDip, bool includeSize)
     {
@@ -2178,6 +2159,7 @@ public partial class MainWindow : Window
     {
         if (_draggingOrderService.HasValue)
         {
+            UpdateOrderDrag(e.GetPosition(OrderItemsControl).Y);
             EndOrderRowDrag(animateSettle: true, releaseCapture: true);
             e.Handled = true;
         }
@@ -2226,7 +2208,8 @@ public partial class MainWindow : Window
         _dragOrderStartY = pointerY;
         _dragOrderSlotTops = slotTops;
         _dragOrderRowStride = stride;
-        _dragOrderGrabOffsetY = pointerY - slotTops[currentIndex];
+        var offset = TryGetOrderRowTransforms(currentIndex, out _, out var row) ? row.Y : 0.0;
+        _dragOrderGrabOffsetY = pointerY - slotTops[currentIndex] - offset;
         _dragOrderOffsetY = 0;
         _isDraggingOrderRow = false;
         return true;
@@ -2264,9 +2247,11 @@ public partial class MainWindow : Window
         if (targetIndex != currentIndex)
         {
             var previousTops = new Dictionary<ServiceId, double>(_viewModel.ServiceOrder.Count);
-            for (var i = 0; i < _viewModel.ServiceOrder.Count && i < _dragOrderSlotTops.Length; i++)
+            // A quick reversal can interrupt the previous slide halfway between slots.
+            for (var i = Math.Min(currentIndex, targetIndex); i <= Math.Max(currentIndex, targetIndex); i++)
             {
-                previousTops[_viewModel.ServiceOrder[i]] = _dragOrderSlotTops[i];
+                var offset = TryGetOrderRowTransforms(i, out _, out var row) ? row.Y : 0.0;
+                previousTops[_viewModel.ServiceOrder[i]] = _dragOrderSlotTops[i] + offset;
             }
 
             MoveServiceToIndex(dragging, targetIndex);
@@ -2286,13 +2271,18 @@ public partial class MainWindow : Window
                     }
 
                     var deltaY = oldTop - _dragOrderSlotTops[i];
-                    if (Math.Abs(deltaY) > 0.5 && TryGetOrderRowTransforms(i, out _, out var siblingTranslate))
+                    if (TryGetOrderRowTransforms(i, out _, out var siblingTranslate))
                     {
                         siblingTranslate.BeginAnimation(TranslateTransform.YProperty, null);
                         siblingTranslate.Y = 0;
-                        siblingTranslate.BeginAnimation(
-                            TranslateTransform.YProperty,
-                            new DoubleAnimation(deltaY, 0.0, duration) { EasingFunction = ease, FillBehavior = FillBehavior.Stop });
+                        if (Math.Abs(deltaY) > 0.5)
+                        {
+                            var slide = new DoubleAnimation(deltaY, 0.0, duration) { EasingFunction = ease, FillBehavior = FillBehavior.Stop };
+                            var clock = slide.CreateClock();
+                            siblingTranslate.ApplyAnimationClock(TranslateTransform.YProperty, clock);
+                            // Another pointer event can arrive before WPF advances the new clock.
+                            clock.Controller!.SeekAlignedToLastTick(TimeSpan.Zero, TimeSeekOrigin.BeginTime);
+                        }
                     }
                 }
             }
@@ -2303,9 +2293,15 @@ public partial class MainWindow : Window
             _dragOrderOffsetY = desiredTop - _dragOrderSlotTops[currentIndex];
             if (TryGetOrderRowTransforms(currentIndex, out var scale, out var translate))
             {
-                scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-                scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
-                translate.BeginAnimation(TranslateTransform.YProperty, null);
+                if (scale.HasAnimatedProperties)
+                {
+                    scale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+                    scale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+                }
+                if (translate.HasAnimatedProperties)
+                {
+                    translate.BeginAnimation(TranslateTransform.YProperty, null);
+                }
                 scale.ScaleX = 1.028;
                 scale.ScaleY = 1.028;
                 translate.Y = _dragOrderOffsetY;
@@ -2351,6 +2347,12 @@ public partial class MainWindow : Window
         if (releaseCapture && OrderListHost.IsMouseCaptured)
         {
             OrderListHost.ReleaseMouseCapture();
+        }
+
+        if (_orderSavePending)
+        {
+            _orderSavePending = false;
+            SaveServiceOrder();
         }
     }
 

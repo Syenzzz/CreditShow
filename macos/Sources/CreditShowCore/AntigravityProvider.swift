@@ -391,22 +391,21 @@ public final class AntigravityProvider: QuotaProvider, @unchecked Sendable {
         return deduped
     }
 
+    public static func poolKey(_ group: QuotaGroupSnapshot) -> String {
+        let ids = group.windows.compactMap { $0.rawId?.lowercased() }
+        guard !ids.isEmpty, ids.count == group.windows.count,
+              ids.allSatisfy({ !$0.isEmpty && !$0.hasPrefix("bucket-") }) else {
+            return "id:\(group.id.lowercased())"
+        }
+        return "buckets:\(ids.sorted().joined(separator: "|"))"
+    }
+
     private static func deduplicateSharedGroups(_ groups: [QuotaGroupSnapshot]) -> [QuotaGroupSnapshot] {
         var byKey: [String: QuotaGroupSnapshot] = [:]
         var ordered: [String] = []
 
         for g in groups {
-            let hasExplicitIds = !g.windows.isEmpty && g.windows.allSatisfy { w in
-                guard let id = w.rawId, !id.isEmpty else { return false }
-                return !id.hasPrefix("bucket-")
-            }
-            let key: String
-            if hasExplicitIds {
-                let ids = g.windows.compactMap { $0.rawId?.lowercased() }.sorted()
-                key = "buckets:\(ids.joined(separator: "|"))"
-            } else {
-                key = "id:\(g.id.lowercased())"
-            }
+            let key = poolKey(g)
 
             if var existing = byKey[key] {
                 if let name = g.name, !name.isEmpty, existing.name?.caseInsensitiveCompare(name) != .orderedSame {

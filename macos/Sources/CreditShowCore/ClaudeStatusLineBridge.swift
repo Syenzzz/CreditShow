@@ -32,11 +32,21 @@ public struct ClaudeBridgeSnapshotRecord: Codable, Equatable, Sendable {
 }
 
 public struct ClaudeStatusLineBackup: Codable, Equatable, Sendable {
+    public var schemaVersion: Int?
+    public var settingsPath: String?
     public var hadStatusLine: Bool
     public var originalStatusLineRawJson: String?
     public var backedUpAtUtc: Date
 
-    public init(hadStatusLine: Bool, originalStatusLineRawJson: String?, backedUpAtUtc: Date) {
+    public init(
+        schemaVersion: Int? = 2,
+        settingsPath: String? = nil,
+        hadStatusLine: Bool,
+        originalStatusLineRawJson: String?,
+        backedUpAtUtc: Date
+    ) {
+        self.schemaVersion = schemaVersion
+        self.settingsPath = settingsPath
         self.hadStatusLine = hadStatusLine
         self.originalStatusLineRawJson = originalStatusLineRawJson
         self.backedUpAtUtc = backedUpAtUtc
@@ -148,15 +158,96 @@ public enum ClaudeStatusLineBridge {
         )
     }
 
-    public static func install(paths: CreditShowPaths, bridgeExecutablePath: String) -> BridgeOperationResult {
-        guard !bridgeExecutablePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              FileManager.default.fileExists(atPath: bridgeExecutablePath)
+    public static let defaultPassthroughTimeout: TimeInterval = 5.0
+    public static let recursionGuardEnvKey = "CREDITSHOW_BRIDGE_ACTIVE"
+
+    private enum BackupValidationResult {
+        case missing
+        case corrupted(String)
+        case valid(ClaudeStatusLineBackup, restoredNode: Any?)
+    }
+
+    private static func loadValidatedBackup(paths: CreditShowPaths) -> BackupValidationResult {
+        let backupURL = paths.claudeStatusLineBackupPath
+        guard FileManager.default.fileExists(atPath: backupURL.path) else {
+            return .missing
+        }
+        guard let data = try? Data(contentsOf: backupURL) else {
+            return .corrupted("无法读取 Claude 状态栏备份文件，已保留当前配置和备份。")
+        }
+        guard let backup = try? AtomicJsonStore.makeDecoder().decode(ClaudeStatusLineBackup.self, from: data) else {
+            return .corrupted("Claude 状态栏备份文件已损坏，已保留当前配置和备份。")
+        }
+
+        if let recordedPath = backup.settingsPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !recordedPath.isEmpty
+        {
+            let expectedPath = paths.claudeSettingsPath.standardizedFileURL.path
+            let actualPath = URL(fileURLWithPath: recordedPath).standardizedFileURL.path
+            if expectedPath != actualPath {
+                return .corrupted("Claude 状态栏备份所属配置路径不匹配，已保留当前配置和备份。")
+            }
+        }
+
+        if backup.hadStatusLine {
+            guard let raw = backup.originalStatusLineRawJson?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  let restored = try? JSONSerialization.jsonObject(with: Data(raw.utf8), options: [])
+            else {
+                return .corrupted("Claude 原有状态栏备份内容损坏，无法恢复，已保留当前配置和备份。")
+            }
+            if let dict = restored as? [String: Any], isBridgeCommand(dict["command"] as? String) {
+                return .corrupted("备份内容指向 CreditShow 自身，已保留当前配置和备份。")
+            }
+            return .valid(backup, restoredNode: restored)
+        }
+
+        return .valid(backup, restoredNode: nil)
+    }
+
+    public static func install(
+        paths: CreditShowPaths,
+        bridgeExecutablePath: String,
+        allowUnstablePath: Bool = false,
+        volumeInspector: AppLocationGuard.VolumeInspector? = nil
+    ) -> BridgeOperationResult {
+        let trimmedBridge = bridgeExecutablePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBridge.isEmpty,
+              FileManager.default.isExecutableFile(atPath: trimmedBridge)
         else {
-            return BridgeOperationResult(success: false, message: "未找到转接程序：\(bridgeExecutableName)")
+            return BridgeOperationResult(success: false, message: "未找到可执行的转接程序：\(bridgeExecutableName)")
+        }
+
+        if !allowUnstablePath {
+            let assessment = AppLocationGuard.assess(
+                executablePath: trimmedBridge,
+                requireExecutable: true,
+                volumeInspector: volumeInspector
+            )
+            if !assessment.isStableForRegistration {
+                return BridgeOperationResult(
+                    success: false,
+                    message: assessment.userMessage ?? "当前程序位于临时目录或只读磁盘映像，请先将 CreditShow.app 移至 /Applications 后再接入 Claude 状态栏。"
+                )
+            }
+        }
+
+        let settingsSnapshot: FileStateSnapshot
+        do {
+            settingsSnapshot = try FileProtectionGuard.captureSnapshot(of: paths.claudeSettingsPath)
+        } catch {
+            return BridgeOperationResult(success: false, message: "无法检查 Claude settings.json 状态：\(error.localizedDescription)")
+        }
+
+        if settingsSnapshot.isSymlink {
+            return BridgeOperationResult(
+                success: false,
+                message: "Claude settings.json 为符号链接，为保护原文件未做修改，请手动配置状态栏。"
+            )
         }
 
         var rootObj: [String: Any] = [:]
-        if FileManager.default.fileExists(atPath: paths.claudeSettingsPath.path) {
+        if settingsSnapshot.exists {
             do {
                 let data = try Data(contentsOf: paths.claudeSettingsPath)
                 let parsed = try JSONSerialization.jsonObject(with: data, options: [])
@@ -173,16 +264,28 @@ public enum ClaudeStatusLineBridge {
         let existingNode = rootObj[existingKey]
         let existingCommand = (existingNode as? [String: Any])?["command"] as? String
         let alreadyManaged = isBridgeCommand(existingCommand)
+        let existingBackupState = loadValidatedBackup(paths: paths)
 
         if !alreadyManaged {
-            let rawJson: String? = existingNode.flatMap { JsonObjectHelper.rawJsonString($0) }
+            let rawJson: String?
+            if let existingNode {
+                guard let encoded = JsonObjectHelper.rawJsonString(existingNode) else {
+                    return BridgeOperationResult(success: false, message: "无法序列化原有 Claude statusLine 配置，未做修改。")
+                }
+                rawJson = encoded
+            } else {
+                rawJson = nil
+            }
             let backup = ClaudeStatusLineBackup(
+                schemaVersion: 2,
+                settingsPath: paths.claudeSettingsPath.standardizedFileURL.path,
                 hadStatusLine: existingNode != nil,
                 originalStatusLineRawJson: rawJson,
                 backedUpAtUtc: Date()
             )
             do {
-                try AtomicJsonStore.save(backup, to: paths.claudeStatusLineBackupPath)
+                let backupData = try AtomicJsonStore.makeEncoder().encode(backup)
+                try FileProtectionGuard.saveAtomicallyGuarded(backupData, to: paths.claudeStatusLineBackupPath)
             } catch {
                 return BridgeOperationResult(success: false, message: "无法备份原有 Claude 状态栏配置：\(error.localizedDescription)")
             }
@@ -190,7 +293,7 @@ public enum ClaudeStatusLineBridge {
 
         var newStatusLine = (existingNode as? [String: Any]) ?? [:]
         newStatusLine["type"] = "command"
-        let quoted = "'\(bridgeExecutablePath.replacingOccurrences(of: "'", with: "'\\''"))'"
+        let quoted = "'\(trimmedBridge.replacingOccurrences(of: "'", with: "'\\''"))'"
         newStatusLine["command"] = quoted
 
         if existingKey != "statusLine" {
@@ -200,21 +303,53 @@ public enum ClaudeStatusLineBridge {
 
         do {
             let jsonData = try JSONSerialization.data(withJSONObject: rootObj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-            try AtomicJsonStore.saveRawData(jsonData, to: paths.claudeSettingsPath)
+            try FileProtectionGuard.saveAtomicallyGuarded(
+                jsonData,
+                to: paths.claudeSettingsPath,
+                expectedSnapshot: settingsSnapshot,
+                defaultMode: 0o600
+            ) { written in
+                guard let parsed = try JSONSerialization.jsonObject(with: written, options: []) as? [String: Any],
+                      let sl = parsed["statusLine"] as? [String: Any],
+                      (sl["command"] as? String) == quoted
+                else {
+                    throw NSError(domain: "ClaudeStatusLineBridge", code: 101, userInfo: [
+                        NSLocalizedDescriptionKey: "写回后的 Claude settings.json 校验失败。"
+                    ])
+                }
+            }
         } catch {
             return BridgeOperationResult(success: false, message: "写入 Claude settings.json 失败：\(error.localizedDescription)")
         }
 
-        return BridgeOperationResult(
-            success: true,
-            message: alreadyManaged ? "已更新 Claude 状态栏转接路径。" : "已接入 Claude 状态栏（原配置已备份）。"
-        )
+        if alreadyManaged {
+            switch existingBackupState {
+            case .valid:
+                return BridgeOperationResult(success: true, message: "已更新 Claude 状态栏转接路径（原备份已保留）。")
+            case .missing, .corrupted:
+                return BridgeOperationResult(success: true, message: "已更新 Claude 状态栏转接路径（原备份缺失或不可用，未覆盖）。")
+            }
+        }
+        return BridgeOperationResult(success: true, message: "已接入 Claude 状态栏（原配置已备份）。")
     }
 
     public static func uninstall(paths: CreditShowPaths) -> BridgeOperationResult {
-        guard FileManager.default.fileExists(atPath: paths.claudeSettingsPath.path) else {
-            try? FileManager.default.removeItem(at: paths.claudeStatusLineBackupPath)
-            return BridgeOperationResult(success: true, message: "未检测到 Claude settings.json，无需还原。")
+        let settingsSnapshot: FileStateSnapshot
+        do {
+            settingsSnapshot = try FileProtectionGuard.captureSnapshot(of: paths.claudeSettingsPath)
+        } catch {
+            return BridgeOperationResult(success: false, message: "无法检查 Claude settings.json 状态：\(error.localizedDescription)")
+        }
+
+        if settingsSnapshot.isSymlink {
+            return BridgeOperationResult(
+                success: false,
+                message: "Claude settings.json 为符号链接，已保留原文件与备份未做修改。"
+            )
+        }
+
+        guard settingsSnapshot.exists else {
+            return BridgeOperationResult(success: true, message: "未检测到 Claude settings.json，已保留现有备份。")
         }
 
         var rootObj: [String: Any]
@@ -222,11 +357,11 @@ public enum ClaudeStatusLineBridge {
             let data = try Data(contentsOf: paths.claudeSettingsPath)
             let parsed = try JSONSerialization.jsonObject(with: data, options: [])
             guard let dict = parsed as? [String: Any] else {
-                return BridgeOperationResult(success: false, message: "Claude settings.json 根节点不是对象，未做修改。")
+                return BridgeOperationResult(success: false, message: "Claude settings.json 根节点不是对象，已保留原配置和备份。")
             }
             rootObj = dict
         } catch {
-            return BridgeOperationResult(success: false, message: "Claude settings.json 解析失败，未做修改：\(error.localizedDescription)")
+            return BridgeOperationResult(success: false, message: "Claude settings.json 解析失败，已保留原配置和备份：\(error.localizedDescription)")
         }
 
         guard let existingKey = rootObj.keys.first(where: { $0.caseInsensitiveCompare("statusLine") == .orderedSame }),
@@ -234,38 +369,66 @@ public enum ClaudeStatusLineBridge {
               let command = statusLine["command"] as? String,
               isBridgeCommand(command)
         else {
-            try? FileManager.default.removeItem(at: paths.claudeStatusLineBackupPath)
-            return BridgeOperationResult(success: true, message: "保留当前 Claude 状态栏设置。")
+            return BridgeOperationResult(success: true, message: "当前 Claude 状态栏未由 CreditShow 接管或已被用户修改，已保留当前配置和备份。")
         }
 
-        if let backup = AtomicJsonStore.load(ClaudeStatusLineBackup.self, from: paths.claudeStatusLineBackupPath) {
-            for k in rootObj.keys where k.caseInsensitiveCompare("statusLine") == .orderedSame {
-                rootObj.removeValue(forKey: k)
-            }
-            if backup.hadStatusLine,
-               let raw = backup.originalStatusLineRawJson,
-               let restored = try? JSONSerialization.jsonObject(with: Data(raw.utf8), options: [])
-            {
-                rootObj["statusLine"] = restored
-            }
-            do {
-                let jsonData = try JSONSerialization.data(withJSONObject: rootObj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-                try AtomicJsonStore.saveRawData(jsonData, to: paths.claudeSettingsPath)
-                try? FileManager.default.removeItem(at: paths.claudeStatusLineBackupPath)
-            } catch {
-                return BridgeOperationResult(success: false, message: "还原 Claude settings.json 失败：\(error.localizedDescription)")
-            }
-            return BridgeOperationResult(success: true, message: backup.hadStatusLine ? "已还原原有 Claude 状态栏配置。" : "已移除 CreditShow 状态栏接入。")
+        let backupValidation = loadValidatedBackup(paths: paths)
+        let backup: ClaudeStatusLineBackup
+        let restoredNode: Any?
+        switch backupValidation {
+        case .missing:
+            return BridgeOperationResult(
+                success: false,
+                message: "未找到原有 Claude 状态栏备份，为防止误删已保留当前配置。"
+            )
+        case .corrupted(let reason):
+            return BridgeOperationResult(success: false, message: reason)
+        case .valid(let validBackup, let node):
+            backup = validBackup
+            restoredNode = node
         }
 
-        rootObj.removeValue(forKey: existingKey)
+        for k in rootObj.keys where k.caseInsensitiveCompare("statusLine") == .orderedSame {
+            rootObj.removeValue(forKey: k)
+        }
+        if backup.hadStatusLine, let restoredNode {
+            rootObj["statusLine"] = restoredNode
+        }
+
         do {
             let jsonData = try JSONSerialization.data(withJSONObject: rootObj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-            try AtomicJsonStore.saveRawData(jsonData, to: paths.claudeSettingsPath)
+            try FileProtectionGuard.saveAtomicallyGuarded(
+                jsonData,
+                to: paths.claudeSettingsPath,
+                expectedSnapshot: settingsSnapshot,
+                defaultMode: 0o600
+            ) { written in
+                guard let parsed = try JSONSerialization.jsonObject(with: written, options: []) as? [String: Any] else {
+                    throw NSError(domain: "ClaudeStatusLineBridge", code: 102, userInfo: [
+                        NSLocalizedDescriptionKey: "还原后的 Claude settings.json 无法解析。"
+                    ])
+                }
+                if backup.hadStatusLine {
+                    guard parsed["statusLine"] != nil else {
+                        throw NSError(domain: "ClaudeStatusLineBridge", code: 103, userInfo: [
+                            NSLocalizedDescriptionKey: "还原后的 Claude settings.json 缺少 statusLine 节点。"
+                        ])
+                    }
+                } else if parsed["statusLine"] != nil {
+                    throw NSError(domain: "ClaudeStatusLineBridge", code: 104, userInfo: [
+                        NSLocalizedDescriptionKey: "移除 statusLine 后校验失败。"
+                    ])
+                }
+            }
+            try? FileManager.default.removeItem(at: paths.claudeStatusLineBackupPath)
         } catch {
-            return BridgeOperationResult(success: false, message: "更新 Claude settings.json 失败：\(error.localizedDescription)")
+            return BridgeOperationResult(success: false, message: "还原 Claude settings.json 失败（备份已保留）：\(error.localizedDescription)")
         }
-        return BridgeOperationResult(success: true, message: "已移除 CreditShow 状态栏接入。")
+
+        return BridgeOperationResult(
+            success: true,
+            message: backup.hadStatusLine ? "已还原原有 Claude 状态栏配置。" : "已移除 CreditShow 状态栏接入。"
+        )
     }
 
     public static func captureFromStdinBytes(
@@ -379,9 +542,15 @@ public enum ClaudeStatusLineBridge {
         stdinData: Data,
         paths: CreditShowPaths,
         nowUtc: Date = Date(),
-        logonSessionId: String? = nil
+        logonSessionId: String? = nil,
+        timeout: TimeInterval = defaultPassthroughTimeout,
+        environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> (exitCode: Int32, stdout: Data, stderr: Data) {
         captureFromStdinBytes(stdinData, paths: paths, nowUtc: nowUtc, logonSessionId: logonSessionId)
+
+        if environment[recursionGuardEnvKey] == "1" {
+            return (0, Data(), Data())
+        }
 
         guard let originalCommand = readOriginalCommand(paths: paths),
               !originalCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -393,6 +562,9 @@ public enum ClaudeStatusLineBridge {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", originalCommand]
+        var childEnv = ExecutableLocator.enrichedEnvironment(base: environment)
+        childEnv[recursionGuardEnvKey] = "1"
+        process.environment = childEnv
 
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
@@ -404,35 +576,55 @@ public enum ClaudeStatusLineBridge {
         let lock = NSLock()
         var outData = Data()
         var errData = Data()
-        let group = DispatchGroup()
+        let ioGroup = DispatchGroup()
 
-        group.enter()
+        ioGroup.enter()
         DispatchQueue.global(qos: .utility).async {
             let d = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
             lock.lock(); outData = d; lock.unlock()
-            group.leave()
+            ioGroup.leave()
         }
-        group.enter()
+        ioGroup.enter()
         DispatchQueue.global(qos: .utility).async {
             let d = stderrPipe.fileHandleForReading.readDataToEndOfFile()
             lock.lock(); errData = d; lock.unlock()
-            group.leave()
+            ioGroup.leave()
+        }
+
+        let doneSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            doneSemaphore.signal()
         }
 
         do {
             try process.run()
         } catch {
+            try? stdinPipe.fileHandleForWriting.close()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForWriting.close()
             return (0, Data(), Data())
         }
 
-        if !stdinData.isEmpty {
-            try? stdinPipe.fileHandleForWriting.write(contentsOf: stdinData)
+        DispatchQueue.global(qos: .utility).async {
+            if !stdinData.isEmpty {
+                try? stdinPipe.fileHandleForWriting.write(contentsOf: stdinData)
+            }
+            try? stdinPipe.fileHandleForWriting.close()
         }
-        try? stdinPipe.fileHandleForWriting.close()
 
-        process.waitUntilExit()
-        group.wait()
+        let effectiveTimeout = max(0.05, timeout)
+        let waitResult = doneSemaphore.wait(timeout: .now() + effectiveTimeout)
+        if waitResult == .timedOut {
+            SystemProcessRunner.terminateProcess(process)
+            _ = ioGroup.wait(timeout: .now() + 0.5)
+            lock.lock()
+            let finalOut = outData
+            let finalErr = errData
+            lock.unlock()
+            return (124, finalOut, finalErr)
+        }
 
+        _ = ioGroup.wait(timeout: .now() + 1.0)
         lock.lock()
         let finalOut = outData
         let finalErr = errData
@@ -462,10 +654,9 @@ public enum ClaudeStatusLineBridge {
     }
 
     private static func readOriginalCommand(paths: CreditShowPaths) -> String? {
-        guard let backup = AtomicJsonStore.load(ClaudeStatusLineBackup.self, from: paths.claudeStatusLineBackupPath),
+        guard case .valid(let backup, let restoredNode) = loadValidatedBackup(paths: paths),
               backup.hadStatusLine,
-              let raw = backup.originalStatusLineRawJson,
-              let root = try? JSONSerialization.jsonObject(with: Data(raw.utf8), options: []) as? [String: Any]
+              let root = restoredNode as? [String: Any]
         else {
             return nil
         }

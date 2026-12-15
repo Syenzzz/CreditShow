@@ -218,8 +218,14 @@ enum PreviewRenderer {
             order: [.codex, .antigravity, .claude],
             antigravityPlan: "Pro"
         )
+        let orderDragSession = OrderDragSession()
         let orderRaw = try requireImage(renderSwiftUI(
-            OrderCardView(viewModel: orderVM, onReorder: { _ in }, onClose: {})
+            OrderCardView(
+                viewModel: orderVM,
+                dragSession: orderDragSession,
+                onCommitOrder: { _ in },
+                onClose: {}
+            )
         ), label: "order-popover")
         let card07 = try requireImage(composeSingleCardPreview(
             title: "07 · 自定义排序浮窗（含可见与隐藏态）",
@@ -228,12 +234,12 @@ enum PreviewRenderer {
         ), label: "07")
         try record("07-order-popover.png", title: "自定义排序浮窗", image: card07)
 
-        // 8. Update dialog (idle + downloading)
+        // 8. Update dialog (manual release-page download: Beta -> Stable & Light/Dark comparison)
         let sampleRelease = ReleaseUpdateInfo(
             tagName: "v1.1.0",
             version: "1.1.0",
             title: "v1.1.0",
-            releaseNotes: "• 新增原生 macOS Universal（Apple Silicon + Intel）客户端\n• 适配液态玻璃悬浮条、菜单栏双环图标与一键更新\n• 支持 Claude Code 状态栏桥接自动接入与还原",
+            releaseNotes: "• 新增原生 macOS Universal（Apple Silicon + Intel）客户端与系统应用图标\n• 优化悬浮条贴边吸附、拖拽排序手感与多屏定位\n• macOS 端当前采用手动安装模式，请前往 GitHub 发布页下载替换",
             releasePageUrl: AppUpdater.latestReleaseWebUrl,
             downloadUrl: "https://github.com/Syenzzz/CreditShow/releases/download/v1.1.0/CreditShow-v1.1.0-macos-universal.zip",
             assetName: "CreditShow-v1.1.0-macos-universal.zip",
@@ -241,26 +247,24 @@ enum PreviewRenderer {
             expectedSha256: nil,
             publishedAtUtc: fixedNow
         )
-        let updateIdleVM = UpdateWindowViewModel(currentVersion: "1.0.3", release: sampleRelease, appBundlePath: "/Applications/CreditShow.app")
-        let updateIdleRaw = try requireImage(renderSwiftUI(
-            UpdateDialogView(vm: updateIdleVM, onSkip: {}, onOpenRelease: {}, onUpdateNow: {}, onClose: {}, embedsScrollView: false)
-        ), label: "update-idle")
+        let updateBetaVM = UpdateWindowViewModel(currentVersion: "1.1.0-beta.1", release: sampleRelease)
+        let updateBetaRaw = try requireImage(renderSwiftUI(
+            UpdateDialogView(vm: updateBetaVM, onSkip: {}, onOpenRelease: {}, onClose: {}, embedsScrollView: false)
+        ), label: "update-beta")
 
-        let updateBusyVM = UpdateWindowViewModel(currentVersion: "1.0.3", release: sampleRelease, appBundlePath: "/Applications/CreditShow.app")
-        updateBusyVM.isUpdating = true
-        updateBusyVM.progressStage = "正在下载更新包…"
-        updateBusyVM.progressFraction = 0.64
-        updateBusyVM.progressPercent = "64% · 1.7 MB / 2.7 MB · 4.2 MB/s"
-        let updateBusyRaw = try requireImage(renderSwiftUI(
-            UpdateDialogView(vm: updateBusyVM, onSkip: {}, onOpenRelease: {}, onUpdateNow: {}, onClose: {}, embedsScrollView: false)
-        ), label: "update-busy")
+        let updateStableVM = UpdateWindowViewModel(currentVersion: "1.0.3", release: sampleRelease)
+        let updateStableRaw = try requireImage(renderSwiftUI(
+            UpdateDialogView(vm: updateStableVM, onSkip: {}, onOpenRelease: {}, onClose: {}, embedsScrollView: false)
+        ), label: "update-stable")
 
         let card08 = try requireImage(composeSideBySideCards(
-            title: "08 · 自动更新弹窗（常规提示 / 下载进度中）",
-            left: updateIdleRaw,
-            right: updateBusyRaw
+            title: "08 · 手动更新弹窗（前往发布页下载 · 浅色 / 深色背景）",
+            left: updateBetaRaw,
+            leftLabel: "浅色背景 · Beta → 正式版",
+            right: updateStableRaw,
+            rightLabel: "深色背景 · 正式版更新"
         ), label: "08")
-        try record("08-update-dialog.png", title: "自动更新弹窗", image: card08)
+        try record("08-update-dialog.png", title: "手动更新弹窗", image: card08)
 
         // 9. Menu bar icon matrix (Light & Dark menu bar, 1x & 4x)
         let card09 = try requireImage(composeMenuBarShowcase(), label: "09")
@@ -273,6 +277,419 @@ enum PreviewRenderer {
         print("PREVIEW 00-overview-sheet.png \(sheet.width)x\(sheet.height)px")
 
         return ["00-overview-sheet.png"] + exported.map { $0.name }
+    }
+
+    // MARK: - App Icon (.iconset) Generation (P1-5)
+
+    @discardableResult
+    static func renderAppIconSet(to iconsetDir: URL) throws -> [String] {
+        try FileManager.default.createDirectory(at: iconsetDir, withIntermediateDirectories: true)
+
+        let specs: [(fileName: String, pointSize: Int, pixelSize: Int)] = [
+            ("icon_16x16.png", 16, 16),
+            ("icon_16x16@2x.png", 16, 32),
+            ("icon_32x32.png", 32, 32),
+            ("icon_32x32@2x.png", 32, 64),
+            ("icon_128x128.png", 128, 128),
+            ("icon_128x128@2x.png", 128, 256),
+            ("icon_256x256.png", 256, 256),
+            ("icon_256x256@2x.png", 256, 512),
+            ("icon_512x512.png", 512, 512),
+            ("icon_512x512@2x.png", 512, 1024)
+        ]
+
+        var written: [String] = []
+        for spec in specs {
+            let image = try requireImage(
+                renderAppIcon(pixelSize: spec.pixelSize),
+                label: spec.fileName
+            )
+            let url = iconsetDir.appendingPathComponent(spec.fileName)
+            try savePNG(image, to: url, pointSize: CGFloat(spec.pointSize))
+            written.append(spec.fileName)
+        }
+        return written
+    }
+
+    private static func renderAppIcon(pixelSize: Int) -> CGImage? {
+        guard pixelSize > 0,
+              let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: pixelSize,
+                height: pixelSize,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
+        else {
+            return nil
+        }
+
+        let designSize: CGFloat = 1024.0
+        let scale = CGFloat(pixelSize) / designSize
+
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.interpolationQuality = .high
+        ctx.translateBy(x: 0, y: CGFloat(pixelSize))
+        ctx.scaleBy(x: scale, y: -scale)
+
+        // Standard macOS squircle proportion (~82% of canvas with safe margin for shadow)
+        let isTiny = pixelSize <= 16
+        let isSmall = pixelSize <= 32
+        let tileSide: CGFloat = isSmall ? 856.0 : 836.0
+        let centerY: CGFloat = isSmall ? 512.0 : 504.0
+        let tileRect = CGRect(
+            x: (designSize - tileSide) * 0.5,
+            y: centerY - tileSide * 0.5,
+            width: tileSide,
+            height: tileSide
+        )
+        let squircle = makeSquirclePath(in: tileRect, exponent: 4.8)
+
+        // 1. Soft exterior drop shadow (kept cleanly inside 1024x1024 bounds)
+        if !isTiny {
+            let shadowLayers: [(offsetY: CGFloat, lineWidth: CGFloat, alpha: CGFloat)] = [
+                (22.0, 62.0, 0.035),
+                (18.0, 44.0, 0.065),
+                (14.0, 28.0, 0.105),
+                (10.0, 14.0, 0.155),
+                (6.0, 5.0, 0.210)
+            ]
+            ctx.saveGState()
+            let outsideClip = CGMutablePath()
+            outsideClip.addRect(CGRect(x: 0, y: 0, width: designSize, height: designSize))
+            outsideClip.addPath(squircle)
+            ctx.addPath(outsideClip)
+            ctx.clip(using: .evenOdd)
+            ctx.setLineJoin(.round)
+            for layer in shadowLayers {
+                ctx.saveGState()
+                ctx.translateBy(x: 0, y: layer.offsetY)
+                ctx.addPath(squircle)
+                ctx.setStrokeColor(NSColor(srgbRed: 0, green: 0, blue: 0, alpha: layer.alpha).cgColor)
+                ctx.setLineWidth(layer.lineWidth)
+                ctx.strokePath()
+                ctx.restoreGState()
+            }
+            ctx.restoreGState()
+        }
+
+        // 2. Obsidian liquid glass squircle base
+        ctx.saveGState()
+        ctx.addPath(squircle)
+        ctx.clip()
+
+        drawIconLinearGradient(
+            ctx: ctx,
+            colorSpace: cs,
+            rect: tileRect,
+            startNorm: CGPoint(x: 0.08, y: 0.02),
+            endNorm: CGPoint(x: 0.92, y: 0.98),
+            stops: [
+                (0.00, MonoPalette.cgColor(0xFF1F232D)),
+                (0.42, MonoPalette.cgColor(0xFF11141B)),
+                (0.82, MonoPalette.cgColor(0xFF0A0C10)),
+                (1.00, MonoPalette.cgColor(0xFF151923))
+            ]
+        )
+
+        // Ambient crown highlight & soft bottom bounce matching LiquidGlassView
+        drawIconRadialGradient(
+            ctx: ctx,
+            colorSpace: cs,
+            center: CGPoint(x: tileRect.minX + tileRect.width * 0.28, y: tileRect.minY + tileRect.height * 0.10),
+            radius: tileRect.width * 0.78,
+            stops: [
+                (0.00, MonoPalette.cgColor(0x32FFFFFF)),
+                (0.48, MonoPalette.cgColor(0x10E8EDF5)),
+                (1.00, MonoPalette.cgColor(0x00FFFFFF))
+            ]
+        )
+        drawIconRadialGradient(
+            ctx: ctx,
+            colorSpace: cs,
+            center: CGPoint(x: tileRect.minX + tileRect.width * 0.74, y: tileRect.minY + tileRect.height * 0.92),
+            radius: tileRect.width * 0.68,
+            stops: [
+                (0.00, MonoPalette.cgColor(0x1AE2E8F2)),
+                (0.55, MonoPalette.cgColor(0x06D8DFEB)),
+                (1.00, MonoPalette.cgColor(0x00FFFFFF))
+            ]
+        )
+
+        // Subtle inner refractive lip (skipped at 16px to preserve crisp edge)
+        if !isTiny {
+            strokeIconPathWithLinearGradient(
+                ctx: ctx,
+                colorSpace: cs,
+                path: squircle,
+                lineWidth: 22.0,
+                lineCap: .round,
+                lineJoin: .round,
+                bounds: tileRect,
+                startNorm: CGPoint(x: 0.12, y: 0.0),
+                endNorm: CGPoint(x: 0.88, y: 1.0),
+                stops: [
+                    (0.00, MonoPalette.cgColor(0x22FFFFFF)),
+                    (0.48, MonoPalette.cgColor(0x06E6ECF6)),
+                    (1.00, MonoPalette.cgColor(0x14EEF2FA))
+                ]
+            )
+        }
+
+        // Crisp Fresnel rim
+        let rimWidth = min(36.0, max(6.0, 0.65 / scale))
+        strokeIconPathWithLinearGradient(
+            ctx: ctx,
+            colorSpace: cs,
+            path: squircle,
+            lineWidth: rimWidth,
+            lineCap: .round,
+            lineJoin: .round,
+            bounds: tileRect,
+            startNorm: CGPoint(x: 0.12, y: 0.0),
+            endNorm: CGPoint(x: 0.88, y: 1.0),
+            stops: [
+                (0.00, MonoPalette.cgColor(0x78FFFFFF)),
+                (0.45, MonoPalette.cgColor(0x22E2E8F2)),
+                (0.88, MonoPalette.cgColor(0x46ECF0F8)),
+                (1.00, MonoPalette.cgColor(0x5EFFFFFF))
+            ]
+        )
+
+        // 3. Concentric dual-ring quota emblem (optical boost for 16px/32px legibility)
+        let center = CGPoint(x: tileRect.midX, y: tileRect.midY)
+        let strokeBoost: CGFloat = isTiny ? 1.44 : (isSmall ? 1.24 : (pixelSize <= 64 ? 1.08 : 1.0))
+        let outerRadius: CGFloat = 264.0
+        let innerRadius: CGFloat = 148.0
+        let outerThickness: CGFloat = 54.0 * strokeBoost
+        let innerThickness: CGFloat = 44.0 * strokeBoost
+        let coreRadius: CGFloat = isTiny ? 44.0 : (isSmall ? 42.0 : 38.0)
+
+        let outerTrackHex: UInt32 = isSmall ? 0x3AFFFFFF : 0x2AFFFFFF
+        let innerTrackHex: UInt32 = isSmall ? 0x2CFFFFFF : 0x1EFFFFFF
+
+        // Outer ring track + 78% bright silver-white arc
+        drawAppIconRing(
+            ctx: ctx,
+            colorSpace: cs,
+            center: center,
+            radius: outerRadius,
+            thickness: outerThickness,
+            fraction: 0.78,
+            trackColor: MonoPalette.cgColor(outerTrackHex),
+            arcStops: [
+                (0.00, MonoPalette.cgColor(0xFFF9FBFE)),
+                (0.55, MonoPalette.cgColor(0xFFEAEEF5)),
+                (1.00, MonoPalette.cgColor(0xFFD7DEE9))
+            ],
+            glowAlpha: isSmall ? 0.0 : 0.14
+        )
+
+        // Inner ring track + 62% cool steel-silver arc
+        drawAppIconRing(
+            ctx: ctx,
+            colorSpace: cs,
+            center: center,
+            radius: innerRadius,
+            thickness: innerThickness,
+            fraction: 0.62,
+            trackColor: MonoPalette.cgColor(innerTrackHex),
+            arcStops: [
+                (0.00, MonoPalette.cgColor(0xFFC2CAD8)),
+                (0.55, MonoPalette.cgColor(0xFFA0AAB9)),
+                (1.00, MonoPalette.cgColor(0xFF8A94A4))
+            ],
+            glowAlpha: isSmall ? 0.0 : 0.08
+        )
+
+        // Center concentric core dot
+        let coreRect = CGRect(
+            x: center.x - coreRadius,
+            y: center.y - coreRadius,
+            width: coreRadius * 2.0,
+            height: coreRadius * 2.0
+        )
+        ctx.saveGState()
+        ctx.addEllipse(in: coreRect)
+        ctx.clip()
+        drawIconRadialGradient(
+            ctx: ctx,
+            colorSpace: cs,
+            center: CGPoint(x: center.x - coreRadius * 0.25, y: center.y - coreRadius * 0.28),
+            radius: coreRadius * 1.45,
+            stops: [
+                (0.00, MonoPalette.cgColor(0xFFFFFFFF)),
+                (0.62, MonoPalette.cgColor(0xFFE6EBF3)),
+                (1.00, MonoPalette.cgColor(0xFFB8C1CF))
+            ]
+        )
+        ctx.restoreGState()
+
+        ctx.restoreGState()
+
+        // 4. Crisp outer dark hairline for contrast on light Finder/Dock backgrounds
+        ctx.saveGState()
+        ctx.addPath(squircle)
+        ctx.setStrokeColor(MonoPalette.cgColor(0xA0000000))
+        ctx.setLineWidth(min(26.0, max(2.2, 0.45 / scale)))
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        return ctx.makeImage()
+    }
+
+    private static func drawAppIconRing(
+        ctx: CGContext,
+        colorSpace: CGColorSpace,
+        center: CGPoint,
+        radius: CGFloat,
+        thickness: CGFloat,
+        fraction: Double,
+        trackColor: CGColor,
+        arcStops: [(CGFloat, CGColor)],
+        glowAlpha: CGFloat
+    ) {
+        let ringRect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2.0, height: radius * 2.0)
+
+        // Track circle
+        ctx.saveGState()
+        ctx.setStrokeColor(trackColor)
+        ctx.setLineWidth(thickness)
+        ctx.strokeEllipse(in: ringRect)
+        ctx.restoreGState()
+
+        let clamped = QuotaMath.clamp(fraction, min: 0.0, max: 1.0)
+        guard clamped > 0.0 else { return }
+
+        let startAngle = -CGFloat.pi * 0.5
+        let sweep = CGFloat(clamped * 2.0 * Double.pi)
+        let arcPath = CGMutablePath()
+        arcPath.addArc(
+            center: center,
+            radius: radius,
+            startAngle: startAngle,
+            endAngle: startAngle + sweep,
+            clockwise: false
+        )
+
+        if glowAlpha > 0.001 {
+            ctx.saveGState()
+            ctx.addPath(arcPath)
+            ctx.setLineWidth(thickness * 1.42)
+            ctx.setLineCap(.round)
+            ctx.setStrokeColor(NSColor(srgbRed: 0.94, green: 0.96, blue: 1.0, alpha: glowAlpha).cgColor)
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
+
+        strokeIconPathWithLinearGradient(
+            ctx: ctx,
+            colorSpace: colorSpace,
+            path: arcPath,
+            lineWidth: thickness,
+            lineCap: .round,
+            lineJoin: .round,
+            bounds: ringRect.insetBy(dx: -thickness * 0.5, dy: -thickness * 0.5),
+            startNorm: CGPoint(x: 0.15, y: 0.05),
+            endNorm: CGPoint(x: 0.85, y: 0.95),
+            stops: arcStops
+        )
+    }
+
+    private static func makeSquirclePath(in rect: CGRect, exponent: Double = 4.8) -> CGPath {
+        let path = CGMutablePath()
+        let cx = Double(rect.midX)
+        let cy = Double(rect.midY)
+        let rx = Double(rect.width) * 0.5
+        let ry = Double(rect.height) * 0.5
+        let power = 2.0 / exponent
+        let segments = 160
+
+        for i in 0..<segments {
+            let theta = (Double(i) / Double(segments)) * (2.0 * Double.pi)
+            let c = cos(theta)
+            let s = sin(theta)
+            let x = cx + rx * (c < 0 ? -1.0 : 1.0) * pow(abs(c), power)
+            let y = cy + ry * (s < 0 ? -1.0 : 1.0) * pow(abs(s), power)
+            let pt = CGPoint(x: x, y: y)
+            if i == 0 {
+                path.move(to: pt)
+            } else {
+                path.addLine(to: pt)
+            }
+        }
+        path.closeSubpath()
+        return path
+    }
+
+    private static func drawIconLinearGradient(
+        ctx: CGContext,
+        colorSpace: CGColorSpace,
+        rect: CGRect,
+        startNorm: CGPoint,
+        endNorm: CGPoint,
+        stops: [(CGFloat, CGColor)]
+    ) {
+        let colors = stops.map { $0.1 } as CFArray
+        let locations = stops.map { $0.0 }
+        guard let grad = CGGradient(colorsSpace: colorSpace, colors: colors, locations: locations) else { return }
+        let start = CGPoint(x: rect.minX + rect.width * startNorm.x, y: rect.minY + rect.height * startNorm.y)
+        let end = CGPoint(x: rect.minX + rect.width * endNorm.x, y: rect.minY + rect.height * endNorm.y)
+        ctx.drawLinearGradient(grad, start: start, end: end, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+    }
+
+    private static func drawIconRadialGradient(
+        ctx: CGContext,
+        colorSpace: CGColorSpace,
+        center: CGPoint,
+        radius: CGFloat,
+        stops: [(CGFloat, CGColor)]
+    ) {
+        let colors = stops.map { $0.1 } as CFArray
+        let locations = stops.map { $0.0 }
+        guard let grad = CGGradient(colorsSpace: colorSpace, colors: colors, locations: locations) else { return }
+        ctx.drawRadialGradient(
+            grad,
+            startCenter: center,
+            startRadius: 0,
+            endCenter: center,
+            endRadius: max(1, radius),
+            options: [.drawsAfterEndLocation]
+        )
+    }
+
+    private static func strokeIconPathWithLinearGradient(
+        ctx: CGContext,
+        colorSpace: CGColorSpace,
+        path: CGPath,
+        lineWidth: CGFloat,
+        lineCap: CGLineCap,
+        lineJoin: CGLineJoin,
+        bounds: CGRect,
+        startNorm: CGPoint,
+        endNorm: CGPoint,
+        stops: [(CGFloat, CGColor)]
+    ) {
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.setLineWidth(lineWidth)
+        ctx.setLineCap(lineCap)
+        ctx.setLineJoin(lineJoin)
+        ctx.replacePathWithStrokedPath()
+        ctx.clip()
+        drawIconLinearGradient(
+            ctx: ctx,
+            colorSpace: colorSpace,
+            rect: bounds,
+            startNorm: startNorm,
+            endNorm: endNorm,
+            stops: stops
+        )
+        ctx.restoreGState()
     }
 
     // MARK: - Sample Data
@@ -646,7 +1063,9 @@ enum PreviewRenderer {
     private static func composeSideBySideCards(
         title: String,
         left: CGImage,
-        right: CGImage
+        leftLabel: String,
+        right: CGImage,
+        rightLabel: String
     ) -> CGImage? {
         let lw = CGFloat(left.width) / renderScale
         let lh = CGFloat(left.height) / renderScale
@@ -666,8 +1085,8 @@ enum PreviewRenderer {
             drawCardFrameBackground(ctx: ctx, rect: rect, title: title)
             let leftPane = CGRect(x: outerPad, y: outerPad + headerH, width: paneW, height: paneH)
             let rightPane = CGRect(x: outerPad + paneW + gap, y: outerPad + headerH, width: paneW, height: paneH)
-            drawWallpaperPane(ctx: ctx, rect: leftPane, dark: false, label: "可更新提示")
-            drawWallpaperPane(ctx: ctx, rect: rightPane, dark: true, label: "下载进度中")
+            drawWallpaperPane(ctx: ctx, rect: leftPane, dark: false, label: leftLabel)
+            drawWallpaperPane(ctx: ctx, rect: rightPane, dark: true, label: rightLabel)
 
             drawCGImageTopLeft(left, in: CGRect(x: leftPane.midX - lw * 0.5, y: leftPane.midY - lh * 0.5 + 8, width: lw, height: lh), ctx: ctx)
             drawCGImageTopLeft(right, in: CGRect(x: rightPane.midX - rw * 0.5, y: rightPane.midY - rh * 0.5 + 8, width: rw, height: rh), ctx: ctx)
@@ -948,8 +1367,11 @@ enum PreviewRenderer {
         return rep.cgImage
     }
 
-    private static func savePNG(_ image: CGImage, to url: URL) throws {
+    private static func savePNG(_ image: CGImage, to url: URL, pointSize: CGFloat? = nil) throws {
         let rep = NSBitmapImageRep(cgImage: image)
+        if let pointSize {
+            rep.size = NSSize(width: pointSize, height: pointSize)
+        }
         guard let data = rep.representation(using: .png, properties: [:]) else {
             throw NSError(domain: "CreditShow.PreviewRenderer", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "Failed to encode PNG for \(url.lastPathComponent)"

@@ -186,6 +186,12 @@ public enum ExecutableLocator {
         }
 
         env["PATH"] = segments.joined(separator: ":")
+        if let codexHome = normalizeExplicitPath(env["CODEX_HOME"]) {
+            env["CODEX_HOME"] = codexHome
+        }
+        if let claudeConfigDir = normalizeExplicitPath(env["CLAUDE_CONFIG_DIR"]) {
+            env["CLAUDE_CONFIG_DIR"] = claudeConfigDir
+        }
         return env
     }
 
@@ -211,6 +217,9 @@ public enum ExecutableLocator {
         if let explicit = normalizeExplicitPath(overridePath) {
             return FileManager.default.isExecutableFile(atPath: explicit) ? explicit : nil
         }
+        if let envOverride = normalizeExplicitPath(environment["CREDITSHOW_CODEX_PATH"]) {
+            return FileManager.default.isExecutableFile(atPath: envOverride) ? envOverride : nil
+        }
 
         if let found = findOnSearchPaths("codex", environment: environment) {
             return found
@@ -230,6 +239,9 @@ public enum ExecutableLocator {
     ) -> String? {
         if let explicit = normalizeExplicitPath(overridePath) {
             return FileManager.default.isExecutableFile(atPath: explicit) ? explicit : nil
+        }
+        if let envOverride = normalizeExplicitPath(environment["CREDITSHOW_AGY_PATH"]) {
+            return FileManager.default.isExecutableFile(atPath: envOverride) ? envOverride : nil
         }
 
         if let found = findOnSearchPaths("agy", environment: environment) {
@@ -264,6 +276,9 @@ public enum ExecutableLocator {
     ) -> String? {
         if let explicit = normalizeExplicitPath(overridePath) {
             return FileManager.default.isExecutableFile(atPath: explicit) ? explicit : nil
+        }
+        if let envOverride = normalizeExplicitPath(environment["CREDITSHOW_CLAUDE_PATH"]) {
+            return FileManager.default.isExecutableFile(atPath: envOverride) ? envOverride : nil
         }
 
         if let found = findOnSearchPaths("claude", environment: environment) {

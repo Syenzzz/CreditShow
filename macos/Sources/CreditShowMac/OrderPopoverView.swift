@@ -1,16 +1,95 @@
 import CreditShowCore
 import SwiftUI
 
+@MainActor
+final class OrderDragSession: ObservableObject {
+    @Published private(set) var draggingService: ServiceId?
+    @Published private(set) var originalOrder: [ServiceId] = []
+    @Published private(set) var startIndex: Int = 0
+    @Published private(set) var targetSlot: Int = 0
+    @Published private(set) var draggedOffsetY: CGFloat = 0
+    @Published private(set) var previewOrder: [ServiceId] = []
+    private(set) var isCancelled: Bool = false
+
+    func beginIfNeeded(service: ServiceId, currentOrder: [ServiceId]) {
+        if draggingService == nil && !isCancelled {
+            guard let idx = currentOrder.firstIndex(of: service) else { return }
+            draggingService = service
+            originalOrder = currentOrder
+            previewOrder = currentOrder
+            startIndex = idx
+            targetSlot = idx
+            draggedOffsetY = 0
+        }
+    }
+
+    func update(translationY: CGFloat, rowHeight: CGFloat, rowSpacing: CGFloat) {
+        guard !isCancelled, let service = draggingService else { return }
+        let metrics = OrderDragCalculator.compute(
+            originalOrder: originalOrder,
+            draggingService: service,
+            startIndex: startIndex,
+            translationY: Double(translationY),
+            rowHeight: Double(rowHeight),
+            rowSpacing: Double(rowSpacing)
+        )
+        targetSlot = metrics.slot
+        draggedOffsetY = CGFloat(metrics.draggedRowOffset)
+        previewOrder = metrics.previewOrder
+    }
+
+    /// Returns the committed order only when the drag was not cancelled and actually changed order.
+    func finish() -> [ServiceId]? {
+        defer { reset(clearCancelled: true) }
+        guard !isCancelled, draggingService != nil else {
+            return nil
+        }
+        return previewOrder != originalOrder ? previewOrder : nil
+    }
+
+    func cancel() {
+        guard draggingService != nil else { return }
+        isCancelled = true
+        draggingService = nil
+        draggedOffsetY = 0
+        previewOrder = originalOrder
+        targetSlot = startIndex
+    }
+
+    func resetForNewPresentation() {
+        reset(clearCancelled: true)
+    }
+
+    private func reset(clearCancelled: Bool) {
+        draggingService = nil
+        originalOrder = []
+        previewOrder = []
+        startIndex = 0
+        targetSlot = 0
+        draggedOffsetY = 0
+        if clearCancelled {
+            isCancelled = false
+        }
+    }
+}
+
 struct OrderCardView: View {
     @ObservedObject var viewModel: MainViewModel
-    let onReorder: ([ServiceId]) -> Void
+    @ObservedObject var dragSession: OrderDragSession
+    let onCommitOrder: ([ServiceId]) -> Void
     let onClose: () -> Void
-
-    @State private var draggingService: ServiceId?
-    @State private var dragOffsetY: CGFloat = 0
 
     private let rowHeight: CGFloat = 34
     private let rowSpacing: CGFloat = 4
+    private let listCoordinateSpace = "OrderListSpace"
+
+    private var displayedItems: [ServiceOrderItem] {
+        let baseOrder = dragSession.draggingService != nil && !dragSession.originalOrder.isEmpty
+            ? dragSession.originalOrder
+            : viewModel.serviceOrder
+        let itemMap = Dictionary(uniqueKeysWithValues: viewModel.orderItems.map { ($0.service, $0) })
+        return baseOrder.compactMap { itemMap[$0] }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -19,7 +98,10 @@ struct OrderCardView: View {
                     .font(MonoPalette.appFont(size: 12.0, weight: .semibold))
                     .foregroundColor(MonoPalette.textPrimary)
                 Spacer()
-                Button(action: onClose) {
+                Button(action: {
+                    dragSession.cancel()
+                    onClose()
+                }) {
                     Image(systemName: "xmark")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundColor(MonoPalette.textSecondary)
@@ -34,8 +116,20 @@ struct OrderCardView: View {
             .padding(.horizontal, 2)
 
             VStack(spacing: rowSpacing) {
-                ForEach(Array(viewModel.orderItems.enumerated()), id: \.element.id) { index, item in
-                    let isDragging = draggingService == item.service
+                ForEach(Array(displayedItems.enumerated()), id: \.element.id) { index, item in
+                    let isDragging = dragSession.draggingService == item.service
+                    let nonDraggedShift: CGFloat = {
+                        guard dragSession.draggingService != nil, !isDragging else { return 0 }
+                        return CGFloat(OrderDragCalculator.nonDraggedRowDisplacement(
+                            rowIndex: index,
+                            startIndex: dragSession.startIndex,
+                            targetSlot: dragSession.targetSlot,
+                            rowHeight: Double(rowHeight),
+                            rowSpacing: Double(rowSpacing)
+                        ))
+                    }()
+                    let rowOffsetY: CGFloat = isDragging ? dragSession.draggedOffsetY : nonDraggedShift
+
                     HStack(spacing: 9) {
                         DragHandleDots()
                         Text(item.displayName)
@@ -56,44 +150,38 @@ struct OrderCardView: View {
                             )
                     )
                     .scaleEffect(isDragging ? 1.028 : 1.0)
-                    .offset(y: isDragging ? dragOffsetY : 0)
+                    .offset(y: rowOffsetY)
+                    .animation((!isDragging && dragSession.draggingService != nil) ? .easeOut(duration: 0.16) : nil, value: dragSession.targetSlot)
                     .zIndex(isDragging ? 10 : 0)
                     .shadow(color: isDragging ? Color.black.opacity(0.45) : .clear, radius: 8, x: 0, y: 3)
                     .gesture(
-                        DragGesture(minimumDistance: 2)
+                        DragGesture(minimumDistance: 2, coordinateSpace: .named(listCoordinateSpace))
                             .onChanged { value in
-                                draggingService = item.service
-                                dragOffsetY = value.translation.height
-                                let stride = rowHeight + rowSpacing
-                                let deltaSlots = Int((value.translation.height / stride).rounded())
-                                let targetIndex = max(0, min(viewModel.orderItems.count - 1, index + deltaSlots))
-                                if targetIndex != index {
-                                    var updated = viewModel.serviceOrder
-                                    if let currentIdx = updated.firstIndex(of: item.service) {
-                                        updated.remove(at: currentIdx)
-                                        updated.insert(item.service, at: targetIndex)
-                                        withAnimation(.easeOut(duration: 0.15)) {
-                                            onReorder(updated)
-                                        }
-                                        dragOffsetY -= CGFloat(targetIndex - currentIdx) * stride
-                                    }
+                                if dragSession.isCancelled {
+                                    return
                                 }
+                                dragSession.beginIfNeeded(service: item.service, currentOrder: viewModel.serviceOrder)
+                                dragSession.update(
+                                    translationY: value.translation.height,
+                                    rowHeight: rowHeight,
+                                    rowSpacing: rowSpacing
+                                )
                             }
                             .onEnded { _ in
-                                withAnimation(.easeOut(duration: 0.14)) {
-                                    draggingService = nil
-                                    dragOffsetY = 0
+                                if let committed = dragSession.finish() {
+                                    onCommitOrder(committed)
                                 }
                             }
                     )
                 }
             }
+            .coordinateSpace(name: listCoordinateSpace)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .frame(width: 174)
         .background(ObsidianGlassCardBackground(cornerRadius: 15))
-        .padding(12)
+        .padding(24)
     }
 }
 

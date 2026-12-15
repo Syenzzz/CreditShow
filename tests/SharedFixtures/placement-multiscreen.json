@@ -1,0 +1,154 @@
+{
+  "workAreas": {
+    "primary": { "left": 0, "top": 25, "width": 1440, "height": 875 },
+    "upperNegativeY": { "left": 0, "top": -1055, "width": 1920, "height": 1055 },
+    "leftNegativeX": { "left": -1920, "top": 25, "width": 1920, "height": 1055 }
+  },
+  "windowGeometry": {
+    "verticalWidth": 100,
+    "verticalHeight": 158,
+    "horizontalWidth": 158,
+    "horizontalHeight": 100,
+    "bodyThickness": 44
+  },
+  "dragPreviewCases": [
+    {
+      "id": "primary-top-hysteresis-hold",
+      "centerX": 720,
+      "centerY": 135,
+      "currentPreview": "top",
+      "currentlyHorizontal": true,
+      "snapToEdge": true,
+      "expectedPreviewEdge": "top",
+      "expectedPreviewDistance": 88,
+      "expectedSnapEdge": "top",
+      "expectedHorizontal": true,
+      "expectedLeft": 641,
+      "expectedTop": 5
+    },
+    {
+      "id": "upper-screen-negative-y-top-snap",
+      "centerX": 960,
+      "centerY": -1000,
+      "currentPreview": "none",
+      "currentlyHorizontal": false,
+      "snapToEdge": true,
+      "expectedPreviewEdge": "top",
+      "expectedPreviewDistance": 33,
+      "expectedSnapEdge": "top",
+      "expectedHorizontal": true,
+      "expectedLeft": 881,
+      "expectedTop": -1075
+    },
+    {
+      "id": "upper-screen-negative-y-right-snap",
+      "centerX": 1875,
+      "centerY": -500,
+      "currentPreview": "none",
+      "currentlyHorizontal": false,
+      "snapToEdge": true,
+      "expectedPreviewEdge": "right",
+      "expectedPreviewDistance": 23,
+      "expectedSnapEdge": "right",
+      "expectedHorizontal": false,
+      "expectedLeft": 1840,
+      "expectedTop": -579
+    },
+    {
+      "id": "left-screen-negative-x-left-snap",
+      "centerX": -1870,
+      "centerY": 500,
+      "currentPreview": "none",
+      "currentlyHorizontal": false,
+      "snapToEdge": true,
+      "expectedPreviewEdge": "left",
+      "expectedPreviewDistance": 28,
+      "expectedSnapEdge": "left",
+      "expectedHorizontal": false,
+      "expectedLeft": -1940,
+      "expectedTop": 421
+    },
+    {
+      "id": "left-screen-negative-x-bottom-snap",
+      "centerX": -960,
+      "centerY": 1030,
+      "currentPreview": "none",
+      "currentlyHorizontal": false,
+      "snapToEdge": true,
+      "expectedPreviewEdge": "bottom",
+      "expectedPreviewDistance": 28,
+      "expectedSnapEdge": "bottom",
+      "expectedHorizontal": true,
+      "expectedLeft": -1039,
+      "expectedTop": 1000
+    },
+    {
+      "id": "left-screen-negative-x-mid-fallback-right",
+      "centerX": -400,
+      "centerY": 520,
+      "currentPreview": "none",
+      "currentlyHorizontal": false,
+      "snapToEdge": true,
+      "expectedPreviewEdge": "none",
+      "expectedPreviewDistance": 378,
+      "expectedSnapEdge": "right",
+      "expectedHorizontal": false,
+      "expectedLeft": -80,
+      "expectedTop": 441
+    }
+  ],
+  "resolveCases": [
+    {
+      "id": "restore-upper-negative-y",
+      "workAreaKeys": ["primary", "upperNegativeY", "leftNegativeX"],
+      "savedLeft": 880,
+      "savedTop": -1075,
+      "windowWidth": 158,
+      "windowHeight": 100,
+      "snapToEdge": true,
+      "preferredEdge": "top",
+      "expectedLeft": 880,
+      "expectedTop": -1075,
+      "expectedEdge": "top"
+    },
+    {
+      "id": "restore-left-negative-x",
+      "workAreaKeys": ["primary", "upperNegativeY", "leftNegativeX"],
+      "savedLeft": -1940,
+      "savedTop": 420,
+      "windowWidth": 100,
+      "windowHeight": 158,
+      "snapToEdge": true,
+      "preferredEdge": "left",
+      "expectedLeft": -1940,
+      "expectedTop": 420,
+      "expectedEdge": "left"
+    },
+    {
+      "id": "fallback-primary-when-left-removed",
+      "workAreaKeys": ["primary"],
+      "savedLeft": -1940,
+      "savedTop": 420,
+      "windowWidth": 100,
+      "windowHeight": 158,
+      "snapToEdge": true,
+      "preferredEdge": "left",
+      "expectedLeft": -20,
+      "expectedTop": 420,
+      "expectedEdge": "left"
+    },
+    {
+      "id": "fallback-primary-when-upper-removed",
+      "workAreaKeys": ["primary"],
+      "savedLeft": 880,
+      "savedTop": -1075,
+      "windowWidth": 158,
+      "windowHeight": 100,
+      "snapToEdge": true,
+      "preferredEdge": "top",
+      "expectedLeft": 880,
+      "expectedTop": 5,
+      "expectedEdge": "top"
+    }
+  ]
+}

@@ -49,6 +49,7 @@ struct UpdateDialogView: View {
     let onOpenRelease: () -> Void
     let onUpdateNow: () -> Void
     let onClose: () -> Void
+    var embedsScrollView: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -84,14 +85,24 @@ struct UpdateDialogView: View {
                 .buttonStyle(.plain)
             }
 
-            ScrollView {
-                Text(vm.release.releaseNotes.isEmpty ? "暂无更新说明。" : vm.release.releaseNotes)
+            Group {
+                let notesText = Text(vm.release.releaseNotes.isEmpty ? "暂无更新说明。" : vm.release.releaseNotes)
                     .font(MonoPalette.appFont(size: 11.8, weight: .regular))
                     .foregroundColor(MonoPalette.textSecondary)
                     .lineSpacing(4)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                if embedsScrollView {
+                    ScrollView {
+                        notesText
+                    }
+                    .frame(maxHeight: 160)
+                } else {
+                    notesText
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, maxHeight: 160, alignment: .topLeading)
+                        .clipped()
+                }
             }
-            .frame(maxHeight: 160)
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
             .background(

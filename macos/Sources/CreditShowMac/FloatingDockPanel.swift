@@ -33,6 +33,11 @@ private final class DockBorderlessPanel: NSPanel {
     }
 }
 
+private final class FlippedContainerView: NSView {
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+}
+
 private final class DockInteractionView: NSView {
     var onMouseEntered: ((CGPoint) -> Void)?
     var onMouseMoved: ((CGPoint) -> Void)?
@@ -114,7 +119,7 @@ final class FloatingDockController {
     private let panel: DockBorderlessPanel
     private let rootView: DockInteractionView
     private let glassView = LiquidGlassView()
-    private let discContainer = NSView()
+    private let discContainer = FlippedContainerView()
     private var discViews: [ConcentricQuotaRingView] = []
     private var separatorViews: [NSView] = []
 

@@ -3,6 +3,8 @@ bin/
 obj/
 publish/
 dist/
+dist-mac/
+preview-output/
 --nologo/
 macos/.build/
 .DS_Store

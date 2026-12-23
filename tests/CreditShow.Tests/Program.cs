@@ -144,6 +144,36 @@ await RunTest("Distinct Antigravity pools with the same group name keep their ri
         AssertEqual(0.15, vm.TraySummary.MinFiveHourFraction, "both pools contribute to tray");
     }));
 
+await RunTest("Antigravity quota checks disable auto-update only in the CLI process", async () =>
+{
+    const string key = "AGY_CLI_DISABLE_AUTO_UPDATE";
+    var original = Environment.GetEnvironmentVariable(key);
+    var tmp = CreateTempDir();
+    try
+    {
+        var cli = Path.Combine(tmp, "agy.cmd");
+        File.Copy(Path.Combine(fixtureDir, "agy-shared-groups.json"), Path.Combine(tmp, "usage.json"));
+        File.WriteAllText(cli, """
+            @echo off
+            if not "%*"=="usage --json" exit /b 1
+            if not "%AGY_CLI_DISABLE_AUTO_UPDATE%"=="true" exit /b 2
+            type "%~dp0usage.json"
+            """);
+
+        var provider = new AntigravityProvider(overrideExecutablePath: cli, logonSessionProvider: () => "test");
+        var snapshot = await provider.FetchAsync(baseNow, CancellationToken.None);
+        AssertEqual(ProviderState.Ok, snapshot.State, "quota query with auto-update disabled");
+        AssertEqual(original, Environment.GetEnvironmentVariable(key), "parent environment");
+        var codex = ExecutableLocator.CreateStartInfo("codex.exe", ["app-server"]);
+        codex.Environment.TryGetValue(key, out var codexValue);
+        AssertEqual(original, codexValue, "Codex environment");
+    }
+    finally
+    {
+        Directory.Delete(tmp, recursive: true);
+    }
+});
+
 await RunTest("Antigravity parses command.data.groups, deduplicates shared buckets, filters 1970 reset placeholder", () =>
 {
     var snap = AntigravityProvider.ParseUsageJson(ReadFixture("agy-shared-groups.json"), baseNow);

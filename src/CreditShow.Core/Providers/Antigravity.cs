@@ -23,7 +23,9 @@ public sealed class AntigravityProvider : IQuotaProvider
         Func<string>? logonSessionProvider = null,
         Func<bool>? desktopAppDetector = null)
     {
-        _processRunner = processRunner ?? new SystemProcessRunner();
+        // The CLI's separate updater can open a terminal even when the quota query is hidden.
+        _processRunner = processRunner ?? new SystemProcessRunner(
+            psi => psi.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true");
         _overrideExecutablePath = overrideExecutablePath;
         _timeout = timeout ?? TimeSpan.FromSeconds(25);
         _logonSessionProvider = logonSessionProvider ?? AccountFingerprint.GetCurrentLogonSessionId;

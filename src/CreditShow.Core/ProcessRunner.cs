@@ -21,7 +21,7 @@ public interface IProcessRunner
         CancellationToken cancellationToken);
 }
 
-public sealed class SystemProcessRunner : IProcessRunner
+public sealed class SystemProcessRunner(Action<ProcessStartInfo>? configure = null) : IProcessRunner
 {
     public async Task<ProcessRunResult> RunAsync(
         string fileName,
@@ -30,6 +30,7 @@ public sealed class SystemProcessRunner : IProcessRunner
         CancellationToken cancellationToken)
     {
         var psi = ExecutableLocator.CreateStartInfo(fileName, arguments);
+        configure?.Invoke(psi);
         using var process = new Process { StartInfo = psi };
 
         try

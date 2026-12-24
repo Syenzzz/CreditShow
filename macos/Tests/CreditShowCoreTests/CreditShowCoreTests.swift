@@ -1670,6 +1670,37 @@ final class CreditShowCoreTests: XCTestCase {
         XCTAssertEqual(enriched["CLAUDE_CONFIG_DIR"], "/tmp/custom claude dir")
         XCTAssertEqual(enriched["HTTPS_PROXY"], "http://127.0.0.1:7890")
     }
+
+    func testQuotaColorBandBoundariesMatchDisplayedPercent() {
+        XCTAssertEqual(QuotaMath.classifyColorBand(fraction: 1.0), .normal)
+        XCTAssertEqual(QuotaMath.classifyColorBand(fraction: 0.50), .normal)
+        XCTAssertEqual(QuotaMath.classifyColorBand(fraction: 0.495), .normal)
+        XCTAssertEqual(QuotaMath.classifyColorBand(fraction: 0.494), .warning)
+        XCTAssertEqual(QuotaMath.classifyColorBand(fraction: 0.25), .warning)
+        XCTAssertEqual(QuotaMath.classifyColorBand(fraction: 0.245), .warning)
+        XCTAssertEqual(QuotaMath.classifyColorBand(fraction: 0.244), .low)
+        XCTAssertEqual(QuotaMath.classifyColorBand(fraction: 0.004), .low)
+        XCTAssertEqual(QuotaMath.classifyColorBand(fraction: 0.0), .low)
+        XCTAssertEqual(QuotaMath.classifyColorBand(fraction: .nan), .normal)
+        XCTAssertEqual(QuotaMath.classifyColorBand(fraction: .infinity), .normal)
+
+        let cases: [(Double, String, QuotaColorBand)] = [
+            (50.0, "50%", .normal),
+            (49.6, "50%", .normal),
+            (49.4, "49%", .warning),
+            (25.0, "25%", .warning),
+            (24.6, "25%", .warning),
+            (24.4, "24%", .low),
+            (0.4, "<1%", .low)
+        ]
+        for (pct, expectedText, expectedBand) in cases {
+            let w = QuotaWindowSnapshot(windowKind: .fiveHour, durationMinutes: QuotaMath.fiveHourMinutes, remainingPercent: pct)
+            let cell = QuotaMath.formatCell(window: w, capturedAtUtc: baseNow, nowUtc: baseNow)
+            XCTAssertEqual(cell.text, expectedText)
+            XCTAssertNotNil(cell.progressFraction)
+            XCTAssertEqual(QuotaMath.classifyColorBand(fraction: cell.progressFraction!), expectedBand)
+        }
+    }
 }
 
 private struct MockHTTPResponse: Sendable {

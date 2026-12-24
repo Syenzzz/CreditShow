@@ -771,7 +771,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         var track = isOuterFiveHour ? MonoPalette.TrackOuter : MonoPalette.TrackInner;
         if (formatted.IsExhausted)
         {
-            var exhaustedBrush = forDetailBar ? track : MonoPalette.ExhaustedTrack;
+            var exhaustedBrush = MonoPalette.ResolveExhaustedBrush(isOuterFiveHour, snapshot.IsStale, forDetailBar);
             return new RingLayerState(RingVisualMode.Exhausted, 0, exhaustedBrush, exhaustedBrush);
         }
 
@@ -782,9 +782,8 @@ public sealed class MainViewModel : INotifyPropertyChanged
                 : (isOuterFiveHour ? MissingOuterRing : MissingInnerRing);
         }
 
-        var arc = snapshot.IsStale
-            ? (isOuterFiveHour ? MonoPalette.ArcOuterStale : MonoPalette.ArcInnerStale)
-            : (isOuterFiveHour ? MonoPalette.ArcOuter : MonoPalette.ArcInner);
+        var band = QuotaMath.ClassifyColorBand(formatted.ProgressFraction.Value);
+        var arc = MonoPalette.ResolveArcBrush(band, isOuterFiveHour, snapshot.IsStale);
 
         return new RingLayerState(RingVisualMode.Value, formatted.ProgressFraction.Value, arc, track);
     }
@@ -814,18 +813,63 @@ internal static class MonoPalette
     public static readonly MediaBrush GlyphMuted = Freeze(0xA4, 0x9B, 0xA2, 0xAE);
     public static readonly MediaBrush GlyphDim = Freeze(0x52, 0x9B, 0xA2, 0xAE);
 
-    // Luminous crisp monochrome grays floating inside dark smoked liquid glass
+    // Luminous crisp monochrome grays (50%-100%) + restrained warm amber (25%-49%) + coral red (<25%)
     public static readonly MediaBrush ArcOuter = Freeze(0xF5, 0xE6, 0xEA, 0xF0);
     public static readonly MediaBrush ArcInner = Freeze(0xE2, 0x86, 0x8E, 0x9B);
     public static readonly MediaBrush ArcOuterStale = Freeze(0xA4, 0x9C, 0xA4, 0xB0);
     public static readonly MediaBrush ArcInnerStale = Freeze(0x88, 0x67, 0x6E, 0x7A);
 
+    public static readonly MediaBrush ArcOuterWarn = Freeze(0xF5, 0xEA, 0xB9, 0x5E);
+    public static readonly MediaBrush ArcInnerWarn = Freeze(0xE2, 0xAD, 0x87, 0x48);
+    public static readonly MediaBrush ArcOuterWarnStale = Freeze(0x9E, 0xB4, 0x94, 0x5B);
+    public static readonly MediaBrush ArcInnerWarnStale = Freeze(0x82, 0x84, 0x6E, 0x4A);
+
+    public static readonly MediaBrush ArcOuterLow = Freeze(0xF5, 0xEE, 0x6B, 0x6B);
+    public static readonly MediaBrush ArcInnerLow = Freeze(0xE2, 0xC4, 0x5C, 0x5E);
+    public static readonly MediaBrush ArcOuterLowStale = Freeze(0xA3, 0xC4, 0x6E, 0x6F);
+    public static readonly MediaBrush ArcInnerLowStale = Freeze(0x8A, 0x9B, 0x56, 0x58);
+
     public static readonly MediaBrush TrackOuter = Freeze(0x26, 0xFF, 0xFF, 0xFF);
     public static readonly MediaBrush TrackInner = Freeze(0x1B, 0xFF, 0xFF, 0xFF);
-    public static readonly MediaBrush ExhaustedTrack = Freeze(0x36, 0xFF, 0xFF, 0xFF);
+    public static readonly MediaBrush ExhaustedOuter = Freeze(0x59, 0xE8, 0x5E, 0x5E);
+    public static readonly MediaBrush ExhaustedInner = Freeze(0x47, 0xD8, 0x56, 0x56);
+    public static readonly MediaBrush ExhaustedStale = Freeze(0x3D, 0xB8, 0x5A, 0x5A);
+    public static readonly MediaBrush ExhaustedDetail = Freeze(0x47, 0xE8, 0x5E, 0x5E);
+    public static readonly MediaBrush ExhaustedDetailStale = Freeze(0x34, 0xB8, 0x5A, 0x5A);
     public static readonly MediaBrush MissingOuter = Freeze(0x2A, 0xFF, 0xFF, 0xFF);
     public static readonly MediaBrush MissingInner = Freeze(0x1C, 0xFF, 0xFF, 0xFF);
     public static readonly MediaBrush PendingRing = Freeze(0x78, 0xAC, 0xB4, 0xC0);
+
+    public static MediaBrush ResolveArcBrush(QuotaColorBand band, bool isOuterFiveHour, bool isStale) => (band, isStale, isOuterFiveHour) switch
+    {
+        (QuotaColorBand.Warning, false, true) => ArcOuterWarn,
+        (QuotaColorBand.Warning, false, false) => ArcInnerWarn,
+        (QuotaColorBand.Warning, true, true) => ArcOuterWarnStale,
+        (QuotaColorBand.Warning, true, false) => ArcInnerWarnStale,
+        (QuotaColorBand.Low, false, true) => ArcOuterLow,
+        (QuotaColorBand.Low, false, false) => ArcInnerLow,
+        (QuotaColorBand.Low, true, true) => ArcOuterLowStale,
+        (QuotaColorBand.Low, true, false) => ArcInnerLowStale,
+        (_, true, true) => ArcOuterStale,
+        (_, true, false) => ArcInnerStale,
+        (_, false, true) => ArcOuter,
+        (_, false, false) => ArcInner
+    };
+
+    public static MediaBrush ResolveExhaustedBrush(bool isOuterFiveHour, bool isStale, bool forDetailBar)
+    {
+        if (forDetailBar)
+        {
+            return isStale ? ExhaustedDetailStale : ExhaustedDetail;
+        }
+
+        if (isStale)
+        {
+            return ExhaustedStale;
+        }
+
+        return isOuterFiveHour ? ExhaustedOuter : ExhaustedInner;
+    }
 
     private static SolidColorBrush Freeze(byte a, byte r, byte g, byte b)
     {

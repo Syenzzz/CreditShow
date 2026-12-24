@@ -17,6 +17,12 @@ public enum QuotaValueKind: String, Codable, Hashable, Sendable {
     case count
 }
 
+public enum QuotaColorBand: Equatable, Sendable {
+    case normal
+    case warning
+    case low
+}
+
 public enum ProviderState: String, Codable, Hashable, Sendable {
     case loading
     case ok

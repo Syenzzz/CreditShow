@@ -16,6 +16,16 @@ public enum QuotaMath {
         Swift.min(upper, Swift.max(lower, value))
     }
 
+    public static func classifyColorBand(fraction: Double) -> QuotaColorBand {
+        guard fraction.isFinite else { return .normal }
+        let pct = clamp(fraction, min: 0.0, max: 1.0) * 100.0
+        let rounded = Int(pct.rounded(.toNearestOrAwayFromZero))
+        if rounded >= 50 {
+            return .normal
+        }
+        return rounded >= 25 ? .warning : .low
+    }
+
     public static func remainingFromUsedPercent(_ usedPercent: Double) -> Double {
         guard usedPercent.isFinite else { return 0 }
         return clamp(100.0 - usedPercent, min: 0.0, max: 100.0)

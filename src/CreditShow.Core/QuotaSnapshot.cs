@@ -23,6 +23,13 @@ public enum QuotaValueKind
     Count = 1
 }
 
+public enum QuotaColorBand
+{
+    Normal = 0,
+    Warning = 1,
+    Low = 2
+}
+
 public enum ProviderState
 {
     Loading = 0,
@@ -140,6 +147,23 @@ public static partial class QuotaMath
         }
 
         return Math.Clamp((1.0 - usedFraction) * 100.0, 0.0, 100.0);
+    }
+
+    public static QuotaColorBand ClassifyColorBand(double fraction)
+    {
+        if (!double.IsFinite(fraction))
+        {
+            return QuotaColorBand.Normal;
+        }
+
+        var pct = Math.Clamp(fraction, 0.0, 1.0) * 100.0;
+        var rounded = (int)Math.Round(pct, 0, MidpointRounding.AwayFromZero);
+        if (rounded >= 50)
+        {
+            return QuotaColorBand.Normal;
+        }
+
+        return rounded >= 25 ? QuotaColorBand.Warning : QuotaColorBand.Low;
     }
 
     public static QuotaWindowKind ClassifyDurationMinutes(long? minutes) => minutes switch

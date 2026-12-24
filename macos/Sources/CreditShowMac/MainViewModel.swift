@@ -547,18 +547,21 @@ final class MainViewModel: ObservableObject {
         }
         let track = isOuterFiveHour ? MonoPalette.trackOuterHex : MonoPalette.trackInnerHex
         if formatted.isExhausted {
-            let ex = forDetailBar ? track : MonoPalette.exhaustedTrackHex
+            let ex = MonoPalette.resolveExhaustedTrackHex(
+                isOuterFiveHour: isOuterFiveHour,
+                isStale: snapshot.isStale,
+                forDetailBar: forDetailBar
+            )
             return RingLayerState(mode: .exhausted, fraction: 0, arcColorHex: ex, trackColorHex: ex)
         }
         guard let frac = formatted.progressFraction else {
             return forDetailBar ? hiddenRing : (isOuterFiveHour ? missingOuterRing : missingInnerRing)
         }
-        let arc: UInt32
-        if snapshot.isStale {
-            arc = isOuterFiveHour ? MonoPalette.arcOuterStaleHex : MonoPalette.arcInnerStaleHex
-        } else {
-            arc = isOuterFiveHour ? MonoPalette.arcOuterHex : MonoPalette.arcInnerHex
-        }
+        let arc = MonoPalette.resolveArcColorHex(
+            band: QuotaMath.classifyColorBand(fraction: frac),
+            isOuterFiveHour: isOuterFiveHour,
+            isStale: snapshot.isStale
+        )
         return RingLayerState(mode: .value, fraction: frac, arcColorHex: arc, trackColorHex: track)
     }
 

@@ -1746,7 +1746,7 @@ await RunTest("Detail window progress bars mirror ring layer modes, hide count-o
         AssertEqual(RingVisualMode.PendingReset, countEdgeDisc.InnerRing.Mode, "pending count without positive total preserves PendingReset side ring");
 
         // Render pixel check for 72% Value bar, Exhausted bar, and NaN fraction (track only).
-        byte SampleAlpha(RingLayerState state, int x)
+        (byte R, byte G, byte B, byte A) SamplePixel(RingLayerState state, int x)
         {
             var control = new QuotaProgressBar { Width = 100, Height = 6, Layer = state };
             control.Measure(new System.Windows.Size(100, 6));
@@ -1755,13 +1755,18 @@ await RunTest("Detail window progress bars mirror ring layer modes, hide count-o
             rtb.Render(control);
             var pixel = new byte[4];
             rtb.CopyPixels(new System.Windows.Int32Rect(x, 3, 1, 1), pixel, 4, 0);
-            return pixel[3];
+            return (pixel[2], pixel[1], pixel[0], pixel[3]);
         }
+
+        byte SampleAlpha(RingLayerState state, int x) => SamplePixel(state, x).A;
 
         Assert(SampleAlpha(row5.Bar, 20) >= 220, "filled segment of 72% bar is luminous");
         Assert(SampleAlpha(row5.Bar, 90) is > 15 and < 80, "unfilled segment of 72% bar stays subtle track");
-        AssertEqual(SampleAlpha(exhaustedWindows[0].Bar, 20), SampleAlpha(exhaustedWindows[0].Bar, 90), "exhausted bar has uniform track alpha");
-        AssertEqual(SampleAlpha(row5.Bar, 90), SampleAlpha(exhaustedWindows[0].Bar, 20), "exhausted bar matches empty track alpha rather than a filled stale bar");
+        var exLeft = SamplePixel(exhaustedWindows[0].Bar, 20);
+        var exRight = SamplePixel(exhaustedWindows[0].Bar, 90);
+        AssertEqual(exLeft.A, exRight.A, "exhausted bar has uniform track alpha");
+        Assert(exLeft.A is > 55 and < 90, $"exhausted bar stays subtle depleted track rather than a filled bar, got alpha={exLeft.A}");
+        Assert(exLeft.R > exLeft.G + 20 && exLeft.R > exLeft.B + 20, $"exhausted bar carries subtle dark-red tint, got RGB=({exLeft.R},{exLeft.G},{exLeft.B})");
 
         var nanLayer = new RingLayerState(RingVisualMode.Value, double.NaN, MonoPalette.ArcOuter, MonoPalette.TrackOuter);
         AssertEqual(SampleAlpha(row5.Bar, 90), SampleAlpha(nanLayer, 20), "NaN fraction renders track only on left");
@@ -2537,6 +2542,167 @@ await RunTest("Shared fixture: placement-multiscreen validates previewEdge snapp
     }
 
     return Task.CompletedTask;
+});
+
+await RunTest("Quota rings and detail bars apply 50%/25% semantic color bands, dim stale colors, tint 0% exhausted track, and keep tray monochrome", async () =>
+{
+    AssertEqual(QuotaColorBand.Normal, QuotaMath.ClassifyColorBand(1.0), "100% -> Normal");
+    AssertEqual(QuotaColorBand.Normal, QuotaMath.ClassifyColorBand(0.50), "50% -> Normal");
+    AssertEqual(QuotaColorBand.Normal, QuotaMath.ClassifyColorBand(0.495), "49.5% rounds to 50% -> Normal");
+    AssertEqual(QuotaColorBand.Warning, QuotaMath.ClassifyColorBand(0.494), "49.4% rounds to 49% -> Warning");
+    AssertEqual(QuotaColorBand.Warning, QuotaMath.ClassifyColorBand(0.25), "25% -> Warning");
+    AssertEqual(QuotaColorBand.Warning, QuotaMath.ClassifyColorBand(0.245), "24.5% rounds to 25% -> Warning");
+    AssertEqual(QuotaColorBand.Low, QuotaMath.ClassifyColorBand(0.244), "24.4% rounds to 24% -> Low");
+    AssertEqual(QuotaColorBand.Low, QuotaMath.ClassifyColorBand(0.004), "<1% -> Low");
+    AssertEqual(QuotaColorBand.Normal, QuotaMath.ClassifyColorBand(double.NaN), "NaN -> Normal fallback");
+    AssertEqual(QuotaColorBand.Normal, QuotaMath.ClassifyColorBand(double.PositiveInfinity), "Infinity -> Normal fallback");
+
+    await RunOnStaAsync(() =>
+    {
+        ProviderSnapshot MakeSnap(double? p5, double? p7, bool isStale = false, bool ex5 = false, bool ex7 = false) => new()
+        {
+            Service = ServiceId.Codex,
+            DisplayName = "Codex",
+            State = isStale ? ProviderState.Stale : ProviderState.Ok,
+            IsStale = isStale,
+            CapturedAtUtc = baseNow,
+            Groups =
+            [
+                new QuotaGroupSnapshot
+                {
+                    Id = "default",
+                    Windows =
+                    [
+                        new QuotaWindowSnapshot
+                        {
+                            WindowKind = QuotaWindowKind.FiveHour,
+                            DurationMinutes = QuotaMath.FiveHourMinutes,
+                            RemainingPercent = p5,
+                            IsExhausted = ex5,
+                            ResetsAtUtc = baseNow.AddHours(2)
+                        },
+                        new QuotaWindowSnapshot
+                        {
+                            WindowKind = QuotaWindowKind.SevenDay,
+                            DurationMinutes = QuotaMath.SevenDayMinutes,
+                            RemainingPercent = p7,
+                            IsExhausted = ex7,
+                            ResetsAtUtc = baseNow.AddDays(3)
+                        }
+                    ]
+                }
+            ]
+        };
+
+        var vm = new MainViewModel([ServiceId.Codex], () => baseNow, () => cst);
+
+        // 1. 50%-100% stays original cool monochrome (including 49.6% which displays "50%")
+        vm.UpdateSnapshot(MakeSnap(49.6, 50.0));
+        var dNormal = vm.Discs.Single().Data;
+        AssertEqual("50%", dNormal.Detail.Windows[0].ValueText, "49.6% displays as 50%");
+        AssertEqual(MonoPalette.ArcOuter, dNormal.OuterRing.ArcBrush, "50% outer stays silver-white");
+        AssertEqual(MonoPalette.ArcInner, dNormal.InnerRing.ArcBrush, "50% inner stays cool gray");
+        AssertEqual(MonoPalette.ArcOuter, dNormal.Detail.Windows[0].Bar.ArcBrush, "50% detail bar matches outer");
+        AssertEqual(MonoPalette.ArcInner, dNormal.Detail.Windows[1].Bar.ArcBrush, "50% detail bar matches inner");
+
+        // 2. 25%-49% turns warm amber with outer-bright / inner-subdued hierarchy
+        vm.UpdateSnapshot(MakeSnap(49.4, 24.6));
+        var dWarn = vm.Discs.Single().Data;
+        AssertEqual("49%", dWarn.Detail.Windows[0].ValueText, "49.4% displays as 49%");
+        AssertEqual("25%", dWarn.Detail.Windows[1].ValueText, "24.6% displays as 25%");
+        AssertEqual(MonoPalette.ArcOuterWarn, dWarn.OuterRing.ArcBrush, "49% outer uses warm amber");
+        AssertEqual(MonoPalette.ArcInnerWarn, dWarn.InnerRing.ArcBrush, "25% inner uses deeper amber");
+        AssertEqual(MonoPalette.ArcOuterWarn, dWarn.Detail.Windows[0].Bar.ArcBrush, "49% detail bar uses warm amber");
+        AssertEqual(MonoPalette.ArcInnerWarn, dWarn.Detail.Windows[1].Bar.ArcBrush, "25% detail bar uses deeper amber");
+
+        // 3. <25% turns coral red with outer-bright / inner-subdued hierarchy
+        vm.UpdateSnapshot(MakeSnap(24.4, 0.4));
+        var dLow = vm.Discs.Single().Data;
+        AssertEqual("24%", dLow.Detail.Windows[0].ValueText, "24.4% displays as 24%");
+        AssertEqual("<1%", dLow.Detail.Windows[1].ValueText, "0.4% displays as <1%");
+        AssertEqual(MonoPalette.ArcOuterLow, dLow.OuterRing.ArcBrush, "24% outer uses coral red");
+        AssertEqual(MonoPalette.ArcInnerLow, dLow.InnerRing.ArcBrush, "<1% inner uses deeper coral red");
+        AssertEqual(MonoPalette.ArcOuterLow, dLow.Detail.Windows[0].Bar.ArcBrush, "24% detail bar uses coral red");
+        AssertEqual(MonoPalette.ArcInnerLow, dLow.Detail.Windows[1].Bar.ArcBrush, "<1% detail bar uses deeper coral red");
+
+        // 4. Stale snapshots preserve hue band while desaturating/dimming
+        vm.UpdateSnapshot(MakeSnap(78.0, 35.0, isStale: true));
+        var dStaleMix = vm.Discs.Single().Data;
+        AssertEqual(MonoPalette.ArcOuterStale, dStaleMix.OuterRing.ArcBrush, "stale >=50% outer uses stale silver");
+        AssertEqual(MonoPalette.ArcInnerWarnStale, dStaleMix.InnerRing.ArcBrush, "stale 25-49% inner uses stale amber");
+
+        vm.UpdateSnapshot(MakeSnap(18.0, 12.0, isStale: true));
+        var dStaleLow = vm.Discs.Single().Data;
+        AssertEqual(MonoPalette.ArcOuterLowStale, dStaleLow.OuterRing.ArcBrush, "stale <25% outer uses stale red");
+        AssertEqual(MonoPalette.ArcInnerLowStale, dStaleLow.InnerRing.ArcBrush, "stale <25% inner uses stale inner red");
+
+        // 5. 0% exhausted uses dark-red depleted track (ring outer/inner vs detail bar vs stale)
+        vm.UpdateSnapshot(MakeSnap(0.0, 0.0, isStale: false, ex5: true, ex7: true));
+        var dEx = vm.Discs.Single().Data;
+        AssertEqual(RingVisualMode.Exhausted, dEx.OuterRing.Mode, "0% outer mode");
+        AssertEqual(MonoPalette.ExhaustedOuter, dEx.OuterRing.TrackBrush, "0% outer ring dark-red track");
+        AssertEqual(MonoPalette.ExhaustedInner, dEx.InnerRing.TrackBrush, "0% inner ring dark-red track");
+        AssertEqual(MonoPalette.ExhaustedDetail, dEx.Detail.Windows[0].Bar.TrackBrush, "0% detail bar dark-red track");
+
+        vm.UpdateSnapshot(MakeSnap(0.0, 0.0, isStale: true, ex5: true, ex7: true));
+        var dExStale = vm.Discs.Single().Data;
+        AssertEqual(MonoPalette.ExhaustedStale, dExStale.OuterRing.TrackBrush, "stale 0% ring muted dark-red track");
+        AssertEqual(MonoPalette.ExhaustedDetailStale, dExStale.Detail.Windows[0].Bar.TrackBrush, "stale 0% detail bar muted dark-red track");
+
+        // 6. Real WPF pixel check on ConcentricQuotaRing (amber outer 38% + red inner 18%)
+        vm.UpdateSnapshot(MakeSnap(38.0, 18.0));
+        var dRender = vm.Discs.Single().Data;
+        var ring = new ConcentricQuotaRing
+        {
+            Width = 42,
+            Height = 42,
+            OuterLayer = dRender.OuterRing,
+            InnerLayer = dRender.InnerRing,
+            Glyph = BrandGlyph.OpenAi,
+            GlyphBrush = dRender.GlyphBrush
+        };
+        ring.Measure(new System.Windows.Size(42, 42));
+        ring.Arrange(new System.Windows.Rect(0, 0, 42, 42));
+        var ringRtb = new System.Windows.Media.Imaging.RenderTargetBitmap(42, 42, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+        ringRtb.Render(ring);
+        var ringPixels = new byte[42 * 42 * 4];
+        ringRtb.CopyPixels(ringPixels, 42 * 4, 0);
+        (byte R, byte G, byte B, byte A) ReadRingPixel(int x, int y)
+        {
+            var idx = (y * 42 + x) * 4;
+            return (ringPixels[idx + 2], ringPixels[idx + 1], ringPixels[idx], ringPixels[idx + 3]);
+        }
+
+        // Sample 30 deg clockwise from 12 o'clock on outer (r=19.3 -> 31,4) and inner (r=14.25 -> 28,9)
+        var outerPx = ReadRingPixel(31, 4);
+        var innerPx = ReadRingPixel(28, 9);
+        Assert(outerPx.A > 140 && outerPx.R > outerPx.G && outerPx.G > outerPx.B + 30,
+            $"38% outer ring pixel should render warm amber, got RGBA=({outerPx.R},{outerPx.G},{outerPx.B},{outerPx.A})");
+        Assert(innerPx.A > 120 && innerPx.R > innerPx.G + 40 && innerPx.R > innerPx.B + 40,
+            $"18% inner ring pixel should render coral red, got RGBA=({innerPx.R},{innerPx.G},{innerPx.B},{innerPx.A})");
+
+        // 7. Tray icon bitmap stays strictly monochrome even when quotas are in <25% / 0% bands
+        foreach (var isLightTaskbar in new[] { false, true })
+        {
+            using var trayBmp = TrayController.RenderTrayBitmap(
+                new TrayRingSummary(0.18, 0.18, 0.0, TrayRingSeverity.Value, "CreditShow · 最低剩余 18%"),
+                256,
+                isLightTaskbar);
+            var maxChroma = 0;
+            for (var y = 0; y < trayBmp.Height; y += 2)
+            {
+                for (var x = 0; x < trayBmp.Width; x += 2)
+                {
+                    var c = trayBmp.GetPixel(x, y);
+                    if (c.A < 20) continue;
+                    var chroma = Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B));
+                    if (chroma > maxChroma) maxChroma = chroma;
+                }
+            }
+
+            Assert(maxChroma <= 32, $"tray icon (light={isLightTaskbar}) must remain pure monochrome, got maxChroma={maxChroma}");
+        }
+    });
 });
 
 Console.WriteLine($"SUMMARY: passed={passed}, failed={failed}");

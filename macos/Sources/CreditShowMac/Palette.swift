@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CreditShowCore
 import SwiftUI
 
 enum BrandGlyph: Equatable, Hashable {
@@ -59,12 +60,53 @@ enum MonoPalette {
     static let arcOuterStaleHex: UInt32 = 0xA49CA4B0
     static let arcInnerStaleHex: UInt32 = 0x88676E7A
 
+    static let arcOuterWarnHex: UInt32 = 0xF5EAB95E
+    static let arcInnerWarnHex: UInt32 = 0xE2AD8748
+    static let arcOuterWarnStaleHex: UInt32 = 0x9EB4945B
+    static let arcInnerWarnStaleHex: UInt32 = 0x82846E4A
+
+    static let arcOuterLowHex: UInt32 = 0xF5EE6B6B
+    static let arcInnerLowHex: UInt32 = 0xE2C45C5E
+    static let arcOuterLowStaleHex: UInt32 = 0xA3C46E6F
+    static let arcInnerLowStaleHex: UInt32 = 0x8A9B5658
+
     static let trackOuterHex: UInt32 = 0x26FFFFFF
     static let trackInnerHex: UInt32 = 0x1BFFFFFF
-    static let exhaustedTrackHex: UInt32 = 0x36FFFFFF
+    static let exhaustedOuterHex: UInt32 = 0x59E85E5E
+    static let exhaustedInnerHex: UInt32 = 0x47D85656
+    static let exhaustedStaleHex: UInt32 = 0x3DB85A5A
+    static let exhaustedDetailHex: UInt32 = 0x47E85E5E
+    static let exhaustedDetailStaleHex: UInt32 = 0x34B85A5A
     static let missingOuterHex: UInt32 = 0x2AFFFFFF
     static let missingInnerHex: UInt32 = 0x1CFFFFFF
     static let pendingRingHex: UInt32 = 0x78ACB4C0
+
+    static func resolveArcColorHex(band: QuotaColorBand, isOuterFiveHour: Bool, isStale: Bool) -> UInt32 {
+        switch (band, isStale, isOuterFiveHour) {
+        case (.normal, false, true): return arcOuterHex
+        case (.normal, false, false): return arcInnerHex
+        case (.normal, true, true): return arcOuterStaleHex
+        case (.normal, true, false): return arcInnerStaleHex
+        case (.warning, false, true): return arcOuterWarnHex
+        case (.warning, false, false): return arcInnerWarnHex
+        case (.warning, true, true): return arcOuterWarnStaleHex
+        case (.warning, true, false): return arcInnerWarnStaleHex
+        case (.low, false, true): return arcOuterLowHex
+        case (.low, false, false): return arcInnerLowHex
+        case (.low, true, true): return arcOuterLowStaleHex
+        case (.low, true, false): return arcInnerLowStaleHex
+        }
+    }
+
+    static func resolveExhaustedTrackHex(isOuterFiveHour: Bool, isStale: Bool, forDetailBar: Bool) -> UInt32 {
+        if forDetailBar {
+            return isStale ? exhaustedDetailStaleHex : exhaustedDetailHex
+        }
+        if isStale {
+            return exhaustedStaleHex
+        }
+        return isOuterFiveHour ? exhaustedOuterHex : exhaustedInnerHex
+    }
 
     static let textPrimary = swiftUIColor(0xFFF0F3F8)
     static let textSecondary = swiftUIColor(0xFFA3AAB6)

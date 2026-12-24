@@ -87,10 +87,6 @@ final class LiquidGlassView: NSView {
         )
     }
 
-    func containsInteractivePoint(_ pointInSurface: CGPoint) -> Bool {
-        interactiveBodyPath().contains(pointInSurface)
-    }
-
     static func computeMorphBodyRect(
         totalWidth: Double,
         totalHeight: Double,
